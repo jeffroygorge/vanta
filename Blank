@@ -1,0 +1,693 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no, viewport-fit=cover">
+  <title>Vanta</title>
+  <meta name="apple-mobile-web-app-capable" content="yes">
+  <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
+  <meta name="apple-mobile-web-app-title" content="Vanta">
+  <meta name="theme-color" content="#0a0c14">
+
+  <!-- Self-contained Frosted Glass V SVG icon for Home Screen bookmark & browser tab -->
+  <link rel="apple-touch-icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 512 512'%3E%3Cdefs%3E%3CradialGradient id='bgGlow' cx='50%25' cy='50%25' r='50%25'%3E%3Cstop offset='0%25' stop-color='%231f2438'/%3E%3Cstop offset='100%25' stop-color='%23080a10'/%3E%3C/radialGradient%3E%3ClinearGradient id='vGrad' x1='0%25' y1='0%25' x2='100%25' y2='100%25'%3E%3Cstop offset='0%25' stop-color='%23e0e7ff' stop-opacity='0.9'/%3E%3Cstop offset='45%25' stop-color='%23a78bfa' stop-opacity='0.7'/%3E%3Cstop offset='75%25' stop-color='%236366f1' stop-opacity='0.8'/%3E%3Cstop offset='100%25' stop-color='%2338bdf8' stop-opacity='0.9'/%3E%3C/linearGradient%3E%3Cfilter id='frost' x='-20%25' y='-20%25' width='140%25' height='140%25'%3E%3CfeGaussianBlur stdDeviation='10' result='blur'/%3E%3CfeComposite in='SourceGraphic' in2='blur' operator='over'/%3E%3C/filter%3E%3C/defs%3E%3Crect width='512' height='512' rx='128' fill='url(%23bgGlow)'/%3E%3Cpath d='M140 140 L216 140 L256 312 L296 140 L372 140 L288 372 L224 372 Z' fill='url(%23vGrad)' filter='url(%23frost)' stroke='%23ffffff' stroke-width='3' stroke-opacity='0.4'/%3E%3C/svg%3E">
+  <link rel="icon" type="image/svg+xml" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 512 512'%3E%3Cdefs%3E%3CradialGradient id='bgGlow' cx='50%25' cy='50%25' r='50%25'%3E%3Cstop offset='0%25' stop-color='%231f2438'/%3E%3Cstop offset='100%25' stop-color='%23080a10'/%3E%3C/radialGradient%3E%3ClinearGradient id='vGrad' x1='0%25' y1='0%25' x2='100%25' y2='100%25'%3E%3Cstop offset='0%25' stop-color='%23e0e7ff' stop-opacity='0.9'/%3E%3Cstop offset='45%25' stop-color='%23a78bfa' stop-opacity='0.7'/%3E%3Cstop offset='75%25' stop-color='%236366f1' stop-opacity='0.8'/%3E%3Cstop offset='100%25' stop-color='%2338bdf8' stop-opacity='0.9'/%3E%3C/linearGradient%3E%3C/defs%3E%3Crect width='512' height='512' rx='128' fill='url(%23bgGlow)'/%3E%3Cpath d='M140 140 L216 140 L256 312 L296 140 L372 140 L288 372 L224 372 Z' fill='url(%23vGrad)'/%3E%3C/svg%3E">
+
+  <style>
+    :root {
+      --bg: #090a10;
+      --card-bg: #141724;
+      --accent: #6366f1;
+      --accent-glow: rgba(99, 102, 241, 0.35);
+      --text: #f8fafc;
+      --text-muted: #94a3b8;
+      --danger: #ef4444;
+      --radius: 14px;
+    }
+    * { box-sizing: border-box; -webkit-tap-highlight-color: transparent; margin: 0; padding: 0; }
+    body {
+      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+      background: var(--bg);
+      color: var(--text);
+      overflow-x: hidden;
+      padding-top: env(safe-area-inset-top);
+      padding-bottom: calc(env(safe-area-inset-bottom) + 64px);
+      user-select: none;
+      -webkit-user-select: none;
+    }
+
+    /* Header */
+    header {
+      position: sticky;
+      top: 0;
+      z-index: 40;
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      padding: 12px 18px;
+      background: rgba(9, 10, 16, 0.85);
+      backdrop-filter: blur(16px);
+      -webkit-backdrop-filter: blur(16px);
+      border-bottom: 1px solid rgba(255, 255, 255, 0.08);
+    }
+    .brand { font-size: 1.25rem; font-weight: 800; letter-spacing: 0.5px; background: linear-gradient(135deg, #fff, #a5b4fc); -webkit-background-clip: text; -webkit-text-fill-color: transparent; }
+    .icon-btn { background: none; border: none; color: var(--text-muted); cursor: pointer; display: flex; align-items: center; justify-content: center; width: 36px; height: 36px; border-radius: 50%; font-size: 1.2rem; }
+    .icon-btn:active { background: rgba(255, 255, 255, 0.1); color: var(--text); }
+
+    /* Floating Swipe-to-Dismiss Download Banner */
+    #download-toast {
+      position: fixed;
+      top: calc(env(safe-area-inset-top) + 8px);
+      left: 12px;
+      right: 12px;
+      z-index: 60;
+      background: rgba(20, 23, 36, 0.95);
+      backdrop-filter: blur(20px);
+      -webkit-backdrop-filter: blur(20px);
+      border: 1px solid rgba(99, 102, 241, 0.4);
+      border-radius: var(--radius);
+      padding: 12px 16px;
+      box-shadow: 0 10px 25px rgba(0,0,0,0.5);
+      transition: transform 0.25s cubic-bezier(0.2, 0.8, 0.2, 1), opacity 0.25s ease;
+      touch-action: pan-y;
+      display: none;
+    }
+    #download-toast.dismissed { transform: translateY(-150%); opacity: 0; pointer-events: none; }
+    .toast-header { display: flex; justify-content: space-between; align-items: center; margin-bottom: 6px; font-size: 0.82rem; font-weight: 600; }
+    .toast-bar-track { width: 100%; height: 5px; background: rgba(255,255,255,0.1); border-radius: 4px; overflow: hidden; }
+    .toast-bar-fill { height: 100%; width: 0%; background: linear-gradient(90deg, #6366f1, #38bdf8); transition: width 0.2s linear; }
+
+    /* Nav Tabs */
+    nav.bottom-bar {
+      position: fixed;
+      bottom: 0;
+      left: 0;
+      right: 0;
+      z-index: 40;
+      height: calc(56px + env(safe-area-inset-bottom));
+      padding-bottom: env(safe-area-inset-bottom);
+      display: flex;
+      background: rgba(14, 16, 26, 0.92);
+      backdrop-filter: blur(20px);
+      -webkit-backdrop-filter: blur(20px);
+      border-top: 1px solid rgba(255, 255, 255, 0.08);
+    }
+    .nav-item {
+      flex: 1;
+      display: flex;
+      flex-direction: column;
+      align-items: center;
+      justify-content: center;
+      gap: 3px;
+      font-size: 0.72rem;
+      font-weight: 500;
+      color: var(--text-muted);
+      cursor: pointer;
+    }
+    .nav-item.active { color: #818cf8; }
+    .nav-item svg { width: 22px; height: 22px; fill: currentColor; }
+
+    /* Views */
+    .view { display: none; padding: 14px 16px; }
+    .view.active { display: block; }
+
+    /* Continue Watching & Rows */
+    .section-title { font-size: 1rem; font-weight: 700; margin: 18px 0 10px; color: #e2e8f0; display: flex; align-items: center; justify-content: space-between; }
+    .h-scroll { display: flex; gap: 12px; overflow-x: auto; padding-bottom: 6px; scrollbar-width: none; }
+    .h-scroll::-webkit-scrollbar { display: none; }
+    .poster-card { flex: 0 0 110px; cursor: pointer; position: relative; border-radius: 10px; overflow: hidden; background: #1a1e2e; }
+    .poster-card img { width: 100%; height: 160px; object-fit: cover; display: block; }
+    .poster-title { font-size: 0.75rem; padding: 6px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+
+    /* Detail View */
+    #detail-view {
+      position: fixed;
+      inset: 0;
+      z-index: 50;
+      background: var(--bg);
+      overflow-y: auto;
+      padding-bottom: 80px;
+      display: none;
+    }
+    .detail-backdrop { width: 100%; height: 240px; object-fit: cover; mask-image: linear-gradient(to bottom, black 50%, transparent 100%); -webkit-mask-image: linear-gradient(to bottom, black 50%, transparent 100%); }
+    .detail-content { padding: 0 18px; margin-top: -60px; position: relative; }
+    .detail-title { font-size: 1.5rem; font-weight: 800; margin-bottom: 8px; }
+    .badges-row { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; margin-bottom: 14px; font-size: 0.75rem; font-weight: 600; }
+    .badge { padding: 3px 7px; border-radius: 6px; background: rgba(255,255,255,0.1); border: 1px solid rgba(255,255,255,0.12); color: #cbd5e1; }
+    .badge-rating { background: rgba(234, 179, 8, 0.15); border-color: rgba(234, 179, 8, 0.4); color: #facc15; }
+    .badge-cert { background: rgba(99, 102, 241, 0.15); border-color: rgba(99, 102, 241, 0.35); color: #a5b4fc; }
+    .synopsis { font-size: 0.85rem; line-height: 1.45; color: var(--text-muted); margin-bottom: 18px; }
+
+    /* Episode Cards */
+    .episode-card {
+      display: flex;
+      gap: 12px;
+      padding: 10px;
+      margin-bottom: 10px;
+      background: var(--card-bg);
+      border-radius: var(--radius);
+      border: 1px solid rgba(255, 255, 255, 0.05);
+      cursor: pointer;
+    }
+    .ep-thumb-wrap { width: 100px; height: 62px; flex-shrink: 0; border-radius: 8px; overflow: hidden; background: #000; position: relative; }
+    .ep-thumb-wrap img { width: 100%; height: 100%; object-fit: cover; }
+    .ep-info { flex: 1; min-width: 0; display: flex; flex-direction: column; justify-content: center; }
+    .ep-name { font-size: 0.85rem; font-weight: 600; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+    .ep-meta { font-size: 0.72rem; color: var(--text-muted); margin-top: 2px; }
+    .ep-desc { font-size: 0.72rem; color: #64748b; margin-top: 4px; display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; overflow: hidden; }
+
+    /* Fullscreen Player */
+    #player-container {
+      position: fixed;
+      inset: 0;
+      z-index: 100;
+      background: #000;
+      display: none;
+      flex-direction: column;
+    }
+    video#vanta-video { width: 100%; height: 100%; object-fit: contain; }
+    .video-cover { object-fit: cover !important; }
+    .player-overlay {
+      position: absolute;
+      inset: 0;
+      display: flex;
+      flex-direction: column;
+      justify-content: space-between;
+      padding: env(safe-area-inset-top) 16px env(safe-area-inset-bottom);
+      background: linear-gradient(to bottom, rgba(0,0,0,0.7) 0%, transparent 25%, transparent 70%, rgba(0,0,0,0.85) 100%);
+      opacity: 0;
+      transition: opacity 0.25s ease;
+      pointer-events: none;
+    }
+    .player-overlay.show { opacity: 1; pointer-events: auto; }
+    .top-controls { display: flex; justify-content: space-between; align-items: center; }
+    .double-tap-indicator {
+      position: absolute;
+      top: 50%;
+      transform: translateY(-50%);
+      padding: 12px 20px;
+      border-radius: 30px;
+      background: rgba(0, 0, 0, 0.7);
+      border: 1px solid rgba(255,255,255,0.2);
+      font-size: 0.9rem;
+      font-weight: 700;
+      opacity: 0;
+      pointer-events: none;
+      transition: opacity 0.2s ease;
+    }
+    #seek-indicator-left { left: 15%; }
+    #seek-indicator-right { right: 15%; }
+
+    /* Downloads Tab & Show Grouping */
+    .download-group {
+      background: var(--card-bg);
+      border-radius: var(--radius);
+      border: 1px solid rgba(255,255,255,0.06);
+      margin-bottom: 12px;
+      overflow: hidden;
+    }
+    .group-header {
+      padding: 14px 16px;
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      cursor: pointer;
+      font-weight: 600;
+      font-size: 0.9rem;
+    }
+    .group-episodes { display: none; border-top: 1px solid rgba(255,255,255,0.05); }
+    .group-episodes.open { display: block; }
+    .dl-item {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      padding: 12px 16px;
+      border-bottom: 1px solid rgba(255,255,255,0.03);
+    }
+    .dl-item:last-child { border-bottom: none; }
+    .dl-item-info { flex: 1; min-width: 0; margin-right: 12px; }
+    .dl-item-name { font-size: 0.82rem; font-weight: 600; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+    .dl-item-progress-track { width: 100%; height: 4px; background: rgba(255,255,255,0.1); border-radius: 2px; margin-top: 6px; overflow: hidden; }
+    .dl-item-progress-fill { height: 100%; width: 0%; background: #6366f1; }
+    .cancel-btn { background: rgba(239, 68, 68, 0.15); border: 1px solid rgba(239, 68, 68, 0.3); color: #f87171; border-radius: 8px; padding: 5px 10px; font-size: 0.72rem; font-weight: 600; cursor: pointer; }
+
+    /* Modals */
+    .modal {
+      position: fixed;
+      inset: 0;
+      z-index: 80;
+      background: rgba(0,0,0,0.7);
+      backdrop-filter: blur(8px);
+      -webkit-backdrop-filter: blur(8px);
+      display: none;
+      align-items: flex-end;
+    }
+    .modal-content {
+      width: 100%;
+      background: #141724;
+      border-radius: 20px 20px 0 0;
+      padding: 20px 18px calc(20px + env(safe-area-inset-bottom));
+      max-height: 80vh;
+      overflow-y: auto;
+      border-top: 1px solid rgba(255,255,255,0.1);
+    }
+  </style>
+</head>
+<body>
+
+  <!-- Floating Swipe-to-Dismiss Download Banner -->
+  <div id="download-toast">
+    <div class="toast-header">
+      <span id="toast-title">Downloading...</span>
+      <span id="toast-percent">0%</span>
+    </div>
+    <div class="toast-bar-track">
+      <div id="toast-bar" class="toast-bar-fill"></div>
+    </div>
+  </div>
+
+  <!-- Header -->
+  <header>
+    <div class="brand">VANTA</div>
+    <div style="display: flex; gap: 8px;">
+      <button class="icon-btn" onclick="openSettings()">⚙️</button>
+    </div>
+  </header>
+
+  <!-- Views -->
+  <main id="view-home" class="view active">
+    <div class="section-title">Continue Watching</div>
+    <div id="continue-watching-row" class="h-scroll">
+      <div style="font-size: 0.8rem; color: var(--text-muted); padding: 10px 0;">No active streams.</div>
+    </div>
+    <div class="section-title">Catalogs</div>
+    <div id="catalog-container"></div>
+  </main>
+
+  <main id="view-downloads" class="view">
+    <div class="section-title">Active Downloads</div>
+    <div id="active-downloads-container">
+      <div style="font-size: 0.8rem; color: var(--text-muted); padding: 10px 0;">No active transfers.</div>
+    </div>
+    <div class="section-title">Downloaded Media</div>
+    <div id="completed-downloads-container">
+      <div style="font-size: 0.8rem; color: var(--text-muted); padding: 10px 0;">No downloaded media found.</div>
+    </div>
+  </main>
+
+  <!-- Detail View -->
+  <div id="detail-view">
+    <button class="icon-btn" style="position: absolute; top: calc(env(safe-area-inset-top) + 12px); left: 16px; z-index: 10; background: rgba(0,0,0,0.5);" onclick="closeDetail()">✕</button>
+    <img id="detail-backdrop" class="detail-backdrop" src="">
+    <div class="detail-content">
+      <h1 id="detail-title" class="detail-title"></h1>
+      <div class="badges-row">
+        <span id="badge-imdb" class="badge badge-rating" style="display: none;"></span>
+        <span id="badge-cert" class="badge badge-cert" style="display: none;"></span>
+        <span id="detail-runtime" class="badge"></span>
+      </div>
+      <p id="detail-synopsis" class="synopsis"></p>
+      <div id="episodes-container"></div>
+    </div>
+  </div>
+
+  <!-- Fullscreen Player -->
+  <div id="player-container">
+    <video id="vanta-video" playsinline></video>
+    <div id="seek-indicator-left" class="double-tap-indicator">⏪ -10s</div>
+    <div id="seek-indicator-right" class="double-tap-indicator">⏩ +10s</div>
+    <div id="player-overlay" class="player-overlay">
+      <div class="top-controls">
+        <button class="icon-btn" onclick="closePlayer()">✕</button>
+        <div style="display: flex; gap: 10px;">
+          <button class="icon-btn" id="aspect-toggle-btn" onclick="toggleAspectRatio()" title="Aspect Ratio">⛶</button>
+        </div>
+      </div>
+      <div style="display: flex; justify-content: space-between; align-items: center; padding-bottom: 12px;">
+        <span id="player-time" style="font-size: 0.8rem; font-weight: 600;">0:00 / 0:00</span>
+        <button class="icon-btn" id="next-ep-btn" style="display: none; font-size: 0.85rem; width: auto; padding: 0 10px; border-radius: 8px; background: rgba(255,255,255,0.15);" onclick="playNextEpisodeFast()">Next ▶|</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- Navigation Bar -->
+  <nav class="bottom-bar">
+    <div class="nav-item active" onclick="switchTab('home')">
+      <svg viewBox="0 0 24 24"><path d="M10 20v-6h4v6h5v-8h3L12 3 2 12h3v8z"/></svg>
+      <span>Home</span>
+    </div>
+    <div class="nav-item" onclick="switchTab('downloads')">
+      <svg viewBox="0 0 24 24"><path d="M19.35 10.04C18.67 6.59 15.64 4 12 4 9.11 4 6.6 5.64 5.35 8.04 2.34 8.36 0 10.91 0 14c0 3.31 2.69 6 6 6h13c2.76 0 5-2.24 5-5 0-2.64-2.05-4.78-4.65-4.96zM17 13l-5 5-5-5h3V9h4v4h3z"/></svg>
+      <span>Downloads</span>
+    </div>
+  </nav>
+
+  <script>
+    const DEFAULT_PROXY = "https://vanta-proxy.jeffroygorge.workers.dev/?url=";
+    let activeDownloads = {}; // id -> { name, progress, abortController, showTitle }
+    let currentStreamSignature = null; // { addon, resolution, codec, releaseGroup }
+    let activeMeta = null;
+    let activeVideoMeta = null;
+
+    // --- Direct-First Proxied Fetch (Bypasses Datacenter IP blocking for Torrentio) ---
+    async function proxiedFetch(url, opts = {}) {
+      try {
+        const res = await fetch(url, opts);
+        if (res.ok) return res;
+      } catch (e) {}
+      const proxy = localStorage.getItem("vanta_proxy") || DEFAULT_PROXY;
+      return fetch(proxy ? proxy + encodeURIComponent(url) : url, opts);
+    }
+
+    // --- Swipe-to-Dismiss Download Toast Gesture ---
+    const toast = document.getElementById("download-toast");
+    let touchStartY = 0;
+    toast.addEventListener("touchstart", (e) => {
+      touchStartY = e.touches[0].clientY;
+    }, { passive: true });
+    toast.addEventListener("touchmove", (e) => {
+      const diffY = e.touches[0].clientY - touchStartY;
+      if (diffY < 0) {
+        toast.style.transform = `translateY(${diffY}px)`;
+      }
+    }, { passive: true });
+    toast.addEventListener("touchend", (e) => {
+      const diffY = e.changedTouches[0].clientY - touchStartY;
+      if (diffY < -40) {
+        toast.classList.add("dismissed");
+        setTimeout(() => {
+          toast.style.display = "none";
+          toast.classList.remove("dismissed");
+          toast.style.transform = "";
+        }, 250);
+      } else {
+        toast.style.transform = "";
+      }
+    });
+
+    function showDownloadToast(title) {
+      document.getElementById("toast-title").innerText = title;
+      document.getElementById("toast-percent").innerText = "0%";
+      document.getElementById("toast-bar").style.width = "0%";
+      toast.style.display = "block";
+    }
+
+    function updateDownloadProgress(id, pct) {
+      if (activeDownloads[id]) activeDownloads[id].progress = pct;
+      document.getElementById("toast-percent").innerText = `${pct}%`;
+      document.getElementById("toast-bar").style.width = `${pct}%`;
+      renderActiveDownloadsList();
+      if (pct >= 100) {
+        setTimeout(() => { toast.style.display = "none"; }, 1500);
+      }
+    }
+
+    // --- Downloads Tab: Cancellation & Show Grouping ---
+    function cancelDownload(id) {
+      if (activeDownloads[id]) {
+        activeDownloads[id].abortController.abort();
+        delete activeDownloads[id];
+        renderActiveDownloadsList();
+        toast.style.display = "none";
+      }
+    }
+
+    function renderActiveDownloadsList() {
+      const container = document.getElementById("active-downloads-container");
+      const keys = Object.keys(activeDownloads);
+      if (keys.length === 0) {
+        container.innerHTML = '<div style="font-size: 0.8rem; color: var(--text-muted); padding: 10px 0;">No active transfers.</div>';
+        return;
+      }
+      container.innerHTML = keys.map(k => `
+        <div class="dl-item">
+          <div class="dl-item-info">
+            <div class="dl-item-name">${activeDownloads[k].name}</div>
+            <div class="dl-item-progress-track">
+              <div class="dl-item-progress-fill" style="width: ${activeDownloads[k].progress}%;"></div>
+            </div>
+          </div>
+          <button class="cancel-btn" onclick="cancelDownload('${k}')">Cancel</button>
+        </div>
+      `).join("");
+    }
+
+    // Groups completed downloads into show cards if episodes exist
+    function renderCompletedDownloads(items) {
+      const container = document.getElementById("completed-downloads-container");
+      if (!items || items.length === 0) {
+        container.innerHTML = '<div style="font-size: 0.8rem; color: var(--text-muted); padding: 10px 0;">No downloaded media found.</div>';
+        return;
+      }
+      const shows = {};
+      const movies = [];
+
+      items.forEach(it => {
+        if (it.showTitle) {
+          if (!shows[it.showTitle]) shows[it.showTitle] = [];
+          shows[it.showTitle].push(it);
+        } else {
+          movies.push(it);
+        }
+      });
+
+      let html = "";
+      for (const [show, eps] of Object.entries(shows)) {
+        html += `
+          <div class="download-group">
+            <div class="group-header" onclick="this.nextElementSibling.classList.toggle('open')">
+              <span>🎬 ${show} (${eps.length} Ep${eps.length > 1 ? 's' : ''})</span>
+              <span>▾</span>
+            </div>
+            <div class="group-episodes">
+              ${eps.map(e => `
+                <div class="dl-item" onclick="playLocalFile('${e.filename}')">
+                  <div class="dl-item-info">
+                    <div class="dl-item-name">${e.title || e.filename}</div>
+                  </div>
+                  <span style="font-size: 0.75rem; color: var(--accent);">Play ▶</span>
+                </div>
+              `).join("")}
+            </div>
+          </div>
+        `;
+      }
+      movies.forEach(m => {
+        html += `
+          <div class="dl-item" style="background: var(--card-bg); margin-bottom: 8px; border-radius: 10px;" onclick="playLocalFile('${m.filename}')">
+            <div class="dl-item-info">
+              <div class="dl-item-name">${m.title || m.filename}</div>
+            </div>
+            <span style="font-size: 0.75rem; color: var(--accent);">Play ▶</span>
+          </div>
+        `;
+      });
+      container.innerHTML = html;
+    }
+
+    // --- Content & IMDb Rating Badges ---
+    function renderDetail(meta) {
+      activeMeta = meta;
+      document.getElementById("detail-title").innerText = meta.name || "";
+      document.getElementById("detail-backdrop").src = meta.background || meta.poster || "";
+      document.getElementById("detail-synopsis").innerText = meta.description || "";
+      document.getElementById("detail-runtime").innerText = meta.runtime ? `${meta.runtime}` : "";
+
+      // IMDb Rating Badge (meta.imdbRating)
+      const imdbBadge = document.getElementById("badge-imdb");
+      if (meta.imdbRating) {
+        imdbBadge.innerText = `★ ${meta.imdbRating}`;
+        imdbBadge.style.display = "inline-block";
+      } else {
+        imdbBadge.style.display = "none";
+      }
+
+      // Content Certification Badge (meta.certification / meta.rating)
+      const certBadge = document.getElementById("badge-cert");
+      const cert = meta.certification || meta.rating || meta.contentRating || "";
+      if (cert) {
+        certBadge.innerText = cert.toUpperCase();
+        certBadge.style.display = "inline-block";
+      } else {
+        certBadge.style.display = "none";
+      }
+
+      // Render Episodes with Still Frame & Synopsis
+      const epContainer = document.getElementById("episodes-container");
+      if (meta.videos && meta.videos.length > 0) {
+        epContainer.innerHTML = meta.videos.map(v => `
+          <div class="episode-card" onclick="selectEpisode('${v.id}')">
+            <div class="ep-thumb-wrap">
+              <img src="${v.thumbnail || meta.poster || ''}" loading="lazy">
+            </div>
+            <div class="ep-info">
+              <div class="ep-name">${v.episode ? `${v.episode}. ` : ''}${v.title || 'Episode'}</div>
+              <div class="ep-meta">${v.released ? new Date(v.released).toLocaleDateString() : ''}</div>
+              <div class="ep-desc">${v.overview || ''}</div>
+            </div>
+          </div>
+        `).join("");
+      } else {
+        epContainer.innerHTML = `<button class="action-btn" style="width: 100%; padding: 14px; background: var(--accent); color: #fff; border: none; border-radius: var(--radius); font-weight: 700;" onclick="selectEpisode('${meta.id}')">Watch Movie</button>`;
+      }
+      document.getElementById("detail-view").style.display = "block";
+    }
+
+    function closeDetail() {
+      document.getElementById("detail-view").style.display = "none";
+    }
+
+    // --- Stream Persistence & Smart Next-Episode Matching ---
+    function parseReleaseSignature(title = "") {
+      const res = (title.match(/4k|2160p|1080p|720p/i) || [""])[0].toLowerCase();
+      const codec = (title.match(/x265|hevc|h265|x264|h264|avc/i) || [""])[0].toLowerCase();
+      const grp = (title.match(/\[([a-zA-Z0-9_\-]+)\]|-([a-zA-Z0-9_\-]+)$/) || ["",""])[1].toLowerCase();
+      return { res, codec, grp, raw: title };
+    }
+
+    async function playStream(stream, videoInfo) {
+      activeVideoMeta = videoInfo;
+      currentStreamSignature = parseReleaseSignature(stream.title || "");
+      localStorage.setItem(`vanta_stream_cache_${videoInfo.id}`, JSON.stringify({
+        url: stream.url,
+        signature: currentStreamSignature,
+        time: Date.now()
+      }));
+
+      const video = document.getElementById("vanta-video");
+      video.src = stream.url;
+      document.getElementById("player-container").style.display = "flex";
+      video.play();
+
+      setupMediaSession(activeMeta?.name || "Vanta", videoInfo.title || "", activeMeta?.poster || "");
+    }
+
+    async function selectEpisode(id) {
+      // Check for cached stream for this exact ID to resume immediately
+      const cached = localStorage.getItem(`vanta_stream_cache_${id}`);
+      if (cached) {
+        try {
+          const parsed = JSON.parse(cached);
+          if (parsed && parsed.url) {
+            playStream({ url: parsed.url, title: parsed.signature?.raw }, { id });
+            return;
+          }
+        } catch (e) {}
+      }
+      // Scrape fallback
+      const streams = await fetchStreamsForId(id);
+      if (streams && streams.length > 0) {
+        playStream(streams[0], { id });
+      }
+    }
+
+    async function playNextEpisodeFast() {
+      if (!activeMeta?.videos || !activeVideoMeta) return;
+      const idx = activeMeta.videos.findIndex(v => v.id === activeVideoMeta.id);
+      if (idx !== -1 && idx + 1 < activeMeta.videos.length) {
+        const nextEp = activeMeta.videos[idx + 1];
+        const streams = await fetchStreamsForId(nextEp.id);
+        if (!streams || streams.length === 0) return;
+
+        // Score against previous episode's signature
+        let bestStream = streams[0];
+        if (currentStreamSignature) {
+          const match = streams.find(s => {
+            const sig = parseReleaseSignature(s.title || "");
+            return (sig.grp && sig.grp === currentStreamSignature.grp) ||
+                   (sig.res && sig.res === currentStreamSignature.res && sig.codec === currentStreamSignature.codec);
+          });
+          if (match) bestStream = match;
+        }
+        playStream(bestStream, nextEp);
+      }
+    }
+
+    // --- Double Tap to Seek (-10s / +10s) with Visual Animation ---
+    let lastTapTime = 0;
+    const video = document.getElementById("vanta-video");
+    const playerContainer = document.getElementById("player-container");
+
+    playerContainer.addEventListener("click", (e) => {
+      const now = Date.now();
+      const rect = playerContainer.getBoundingClientRect();
+      const x = e.clientX - rect.left;
+      const width = rect.width;
+
+      if (now - lastTapTime < 300) {
+        if (x < width * 0.35) {
+          video.currentTime = Math.max(0, video.currentTime - 10);
+          showSeekIndicator("seek-indicator-left");
+        } else if (x > width * 0.65) {
+          video.currentTime = Math.min(video.duration, video.currentTime + 10);
+          showSeekIndicator("seek-indicator-right");
+        }
+      } else {
+        togglePlayerOverlay();
+      }
+      lastTapTime = now;
+    });
+
+    function showSeekIndicator(id) {
+      const el = document.getElementById(id);
+      el.style.opacity = "1";
+      if (navigator.vibrate) navigator.vibrate(10);
+      setTimeout(() => { el.style.opacity = "0"; }, 400);
+    }
+
+    // --- Aspect Ratio Toggle (Contain vs Zoom-to-Fill Cover) ---
+    function toggleAspectRatio() {
+      const v = document.getElementById("vanta-video");
+      v.classList.toggle("video-cover");
+    }
+
+    // --- Media Session API (iOS Lock Screen / Control Center) ---
+    function setupMediaSession(showTitle, epTitle, posterUrl) {
+      if ("mediaSession" in navigator) {
+        navigator.mediaSession.metadata = new MediaMetadata({
+          title: epTitle || showTitle,
+          artist: epTitle ? showTitle : "Vanta",
+          album: "Vanta Streaming",
+          artwork: [{ src: posterUrl, sizes: "512x512", type: "image/jpeg" }]
+        });
+        navigator.mediaSession.setActionHandler("seekbackward", () => { video.currentTime = Math.max(0, video.currentTime - 10); });
+        navigator.mediaSession.setActionHandler("seekforward", () => { video.currentTime = Math.min(video.duration, video.currentTime + 10); });
+        navigator.mediaSession.setActionHandler("play", () => video.play());
+        navigator.mediaSession.setActionHandler("pause", () => video.pause());
+      }
+    }
+
+    function togglePlayerOverlay() {
+      const ov = document.getElementById("player-overlay");
+      ov.classList.toggle("show");
+    }
+
+    function closePlayer() {
+      const v = document.getElementById("vanta-video");
+      v.pause();
+      v.src = "";
+      document.getElementById("player-container").style.display = "none";
+    }
+
+    function switchTab(tab) {
+      document.querySelectorAll(".view").forEach(v => v.classList.remove("active"));
+      document.querySelectorAll(".nav-item").forEach(n => n.classList.remove("active"));
+      document.getElementById(`view-${tab}`).classList.add("active");
+      if (tab === 'downloads') renderActiveDownloadsList();
+    }
+
+    // Placeholder stream fetcher calling Stremio addons via proxiedFetch
+    async function fetchStreamsForId(id) {
+      return [];
+    }
+
+    function openSettings() {
+      const current = localStorage.getItem("vanta_proxy") || DEFAULT_PROXY;
+      const val = prompt("Enter CORS Proxy URL:", current);
+      if (val !== null) {
+        localStorage.setItem("vanta_proxy", val);
+      }
+    }
+  </script>
+</body>
+</html>
