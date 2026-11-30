@@ -1570,6 +1570,7 @@
     const CINEMETA = "https://v3-cinemeta.strem.io";
     const FALLBACK_SUB_ADDON = "https://opensubtitles-v3.strem.io";
     const INTRODB_API = "https://api.introdb.app";
+    const DEFAULT_PROXY = "https://vanta-proxy.jeffroygorge.workers.dev/";
     const FAILOVER_MS = 11000;
     const MIN_VALID_DURATION_SEC = 90;
     const MIN_VALID_DOWNLOAD_BYTES = 5 * 1024 * 1024;
@@ -1790,7 +1791,7 @@
 
     // --- Helpers ---
     function proxiedFetch(url, opts = {}) {
-      const proxy = localStorage.getItem("alder_proxy") || "";
+      const proxy = localStorage.getItem("alder_proxy") || DEFAULT_PROXY;
       return fetch(proxy ? proxy + encodeURIComponent(url) : url, opts);
     }
 
@@ -1879,7 +1880,7 @@
       document.getElementById("langPref").value = localStorage.getItem("alder_lang") || "eng";
       document.getElementById("extPlayerPref").value = localStorage.getItem("alder_extPlayer") || "outplayer";
       document.getElementById("iconPref").value = localStorage.getItem("alder_icon") || "play";
-      document.getElementById("proxyIn").value = localStorage.getItem("alder_proxy") || "";
+      document.getElementById("proxyIn").value = localStorage.getItem("alder_proxy") || DEFAULT_PROXY;
 
       document.getElementById("subSizePref").value = localStorage.getItem("alder_sub_size") || "large";
       document.getElementById("subColorPref").value = localStorage.getItem("alder_sub_color") || "white";
@@ -2938,7 +2939,7 @@
         if (activeTab === "downloads") renderDownloadsTab();
       } catch (err) {
         toast.classList.add("hidden");
-        const hasProxy = Boolean(localStorage.getItem("alder_proxy"));
+        const hasProxy = Boolean(localStorage.getItem("alder_proxy") || DEFAULT_PROXY);
         openSheet("In-App Download Blocked", `
           <p style="color:var(--muted); margin-bottom:14px;">${hasProxy ? "The proxy or stream host failed to transfer this file." : "This stream host blocked in-app downloading (CORS). Add your Cloudflare Worker URL in Settings, or save directly via Safari."}</p>
           <a href="${url}" target="_blank" rel="noopener" class="btn-primary" style="display:block; text-align:center; text-decoration:none;">Open Direct Link (${fallbackSizeText || "Save to Files"})</a>
