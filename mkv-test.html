@@ -115,13 +115,26 @@
       log("Using: " + (window.ManagedMediaSource ? "ManagedMediaSource" : "MediaSource"));
 
       try {
-        log("Probing file size (Range: bytes=0-0)...");
-        const probe = await fetch(url, { headers: { Range: "bytes=0-0" } });
-        const cr = probe.headers.get("Content-Range") || "";
-        const m = cr.match(/\/(\d+)$/);
-        const contentLength = m ? Number(m[1]) : Number(probe.headers.get("Content-Length") || 0);
-        if (!contentLength) throw new Error("Could not determine Content-Length (status " + probe.status + ")");
-        log(`Size: ${(contentLength / 1048576).toFixed(1)} MB (HTTP ${probe.status})`);
+log("Probing file size (Range: bytes=0-0)...");
+const PROXY = "https://vanta-proxy.jeffroygorge.workers.dev/?url=";
+let probe = await fetch(url, { headers: { Range: "bytes=0-0" } });
+const ctype = probe.headers.get("Content-Type") || "unknown";
+log(`Direct probe: HTTP ${probe.status} (${ctype})`);
+
+const readLen = r => {
+  const cr = r.headers.get("Content-Range") || "";
+  const m = cr.match(/\/(\d+)$/);
+  return m ? Number(m[1]) : Number(r.headers.get("Content-Length") || 0);
+};
+
+let contentLength = readLen(probe);
+if (!contentLength) {
+  log("Size header hidden by CORS — probing 1 byte via proxy...");
+  probe = await fetch(PROXY + encodeURIComponent(url), { headers: { Range: "bytes=0-0" } });
+  contentLength = readLen(probe);
+}
+if (!contentLength) throw new Error(`Could not determine Content-Length (HTTP ${probe.status}, ${ctype})`);
+log(`Size: ${(contentLength / 1048576).toFixed(1)} MB (HTTP ${probe.status})`);
 
         // Same-origin module worker shim to avoid cross-origin Worker block
         const blob = new Blob([`import "${CDN}/build/worker.js";`], { type: "text/javascript" });
