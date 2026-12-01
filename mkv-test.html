@@ -3,7 +3,7 @@
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover" />
-  <title>Vanta MKV WASM Test 5</title>
+  <title>Vanta MKV WASM Test 6</title>
   <style>
     body { margin: 0; padding: 16px; background: #0b0c16; color: #f8fafc; font-family: -apple-system, sans-serif; }
     input { width: 100%; box-sizing: border-box; padding: 12px; border-radius: 10px; border: 1px solid #334155; background: #141624; color: #fff; font-size: 14px; margin-bottom: 10px; }
@@ -14,7 +14,7 @@
   </style>
 </head>
 <body>
-  <h3 style="margin:0 0 10px;">Vanta MKV WASM Test 5</h3>
+  <h3 style="margin:0 0 10px;">Vanta MKV WASM Test 6</h3>
   <input id="urlIn" type="url" placeholder="Paste direct TorBox .mkv URL here..." />
   <div>
     <button id="playBtn">Play MKV</button>
@@ -181,6 +181,7 @@ log("Audio only ok? " + MS.isTypeSupported(`audio/mp4; codecs="${info.output?.au
         mediaSource.addEventListener("sourceopen", async () => {
           try {
             sourceBuffer = mediaSource.addSourceBuffer(mime);
+            if (Number.isFinite(info?.duration) && info.duration > 0) mediaSource.duration = info.duration;
             if (Number.isFinite(timestampOffset)) sourceBuffer.timestampOffset = timestampOffset;
             await appendBuf(data);
             log("Init segment appended. Starting playback...");
@@ -195,6 +196,7 @@ log("Audio only ok? " + MS.isTypeSupported(`audio/mp4; codecs="${info.output?.au
         mediaSource.addEventListener("endstreaming", () => { log("endstreaming (buffer full)"); });
 
         vid.onseeking = async () => {
+          vid.ontimeupdate = () => { if (!pumping && !stopped && !seeking) pump(); };
           if (!remuxer || !sourceBuffer || stopped) return;
           seeking = true;
           const target = vid.currentTime;
