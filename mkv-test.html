@@ -3,7 +3,7 @@
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover" />
-  <title>Vanta MKV WASM Test 2</title>
+  <title>Vanta MKV WASM Test 3</title>
   <style>
     body { margin: 0; padding: 16px; background: #0b0c16; color: #f8fafc; font-family: -apple-system, sans-serif; }
     input { width: 100%; box-sizing: border-box; padding: 12px; border-radius: 10px; border: 1px solid #334155; background: #141624; color: #fff; font-size: 14px; margin-bottom: 10px; }
@@ -14,7 +14,7 @@
   </style>
 </head>
 <body>
-  <h3 style="margin:0 0 10px;">Vanta MKV WASM Test 2</h3>
+  <h3 style="margin:0 0 10px;">Vanta MKV WASM Test 3</h3>
   <input id="urlIn" type="url" placeholder="Paste direct TorBox .mkv URL here..." />
   <div>
     <button id="playBtn">Play MKV</button>
@@ -121,35 +121,46 @@ let probe = await fetch(url, { headers: { Range: "bytes=0-0" } });
 const ctype = probe.headers.get("Content-Type") || "unknown";
 log(`Direct probe: HTTP ${probe.status} (${ctype})`);
 
-const readLen = r => {
+const readTotal = r => {
   const cr = r.headers.get("Content-Range") || "";
   const m = cr.match(/\/(\d+)$/);
-  return m ? Number(m[1]) : Number(r.headers.get("Content-Length") || 0);
+  if (m) return Number(m[1]);
+  const cl = Number(r.headers.get("Content-Length") || 0);
+  return (r.status === 200 && cl > 1024) ? cl : 0;
 };
 
-let contentLength = readLen(probe);
+let contentLength = readTotal(probe);
 if (!contentLength) {
-  log("Size header hidden by CORS — probing 1 byte via proxy...");
+  log("Content-Range hidden by CORS — probing 1 byte via proxy...");
   probe = await fetch(PROXY + encodeURIComponent(url), { headers: { Range: "bytes=0-0" } });
-  contentLength = readLen(probe);
+  contentLength = readTotal(probe);
 }
 if (!contentLength) throw new Error(`Could not determine Content-Length (HTTP ${probe.status}, ${ctype})`);
 log(`Size: ${(contentLength / 1048576).toFixed(1)} MB (HTTP ${probe.status})`);
 
-        // Same-origin module worker shim to avoid cross-origin Worker block
-        const blob = new Blob([`import "${CDN}/build/worker.js";`], { type: "text/javascript" });
-        workerBlobUrl = URL.createObjectURL(blob);
+// Verify which CDN folder serves libav.wasm before booting the worker
+let publicPath = "";
+for (const dir of ["dist", "build"]) {
+  const testUrl = `${CDN}/${dir}/libav.wasm`;
+  const r = await fetch(testUrl, { method: "HEAD" }).catch(() => null);
+  log(`WASM check ${dir}/libav.wasm: ${r ? r.status : "network error"}`);
+  if (r && r.ok) { publicPath = `${CDN}/${dir}/`; break; }
+}
+if (!publicPath) throw new Error("Could not locate libav.wasm on jsDelivr.");
 
-        log("Booting libav-wasm worker...");
-        remuxer = await makeRemuxer({
-          publicPath: `${CDN}/dist/`,
-          workerUrl: workerBlobUrl,
-          workerOptions: { type: "module" },
-          length: contentLength,
-          read: (offset, size) =>
-            fetch(url, { headers: { Range: `bytes=${offset}-${offset + size - 1}` } })
-              .then(r => { if (!r.ok && r.status !== 206) throw new Error("HTTP " + r.status); return r.arrayBuffer(); })
-        });
+const blob = new Blob([`import "${CDN}/build/worker.js";`], { type: "text/javascript" });
+workerBlobUrl = URL.createObjectURL(blob);
+
+log("Booting libav-wasm worker...");
+remuxer = await makeRemuxer({
+  publicPath,
+  workerUrl: workerBlobUrl,
+  workerOptions: { type: "module" },
+  length: contentLength,
+  read: (offset, size) =>
+    fetch(url, { headers: { Range: `bytes=${offset}-${offset + size - 1}` } })
+      .then(r => { if (!r.ok && r.status !== 206) throw new Error("HTTP " + r.status); return r.arrayBuffer(); })
+});
 
         log("Parsing MKV header...");
         const { data, info, subtitles, timestampOffset } = await remuxer.init();
