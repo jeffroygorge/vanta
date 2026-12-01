@@ -3,7 +3,7 @@
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover" />
-  <title>Vanta MKV WASM Test 6</title>
+  <title>Vanta MKV WASM Test 8</title>
   <style>
     body { margin: 0; padding: 16px; background: #0b0c16; color: #f8fafc; font-family: -apple-system, sans-serif; }
     input { width: 100%; box-sizing: border-box; padding: 12px; border-radius: 10px; border: 1px solid #334155; background: #141624; color: #fff; font-size: 14px; margin-bottom: 10px; }
@@ -14,7 +14,7 @@
   </style>
 </head>
 <body>
-  <h3 style="margin:0 0 10px;">Vanta MKV WASM Test 6</h3>
+  <h3 style="margin:0 0 10px;">Vanta MKV WASM Test 8</h3>
   <input id="urlIn" type="url" placeholder="Paste direct TorBox .mkv URL here..." />
   <div>
     <button id="playBtn">Play MKV</button>
@@ -27,6 +27,7 @@
     import { makeRemuxer } from "https://cdn.jsdelivr.net/npm/libav-wasm@0.8.11/+esm";
 
     const CDN = "https://cdn.jsdelivr.net/npm/libav-wasm@0.8.11";
+    const PROXY = "https://vanta-proxy.jeffroygorge.workers.dev/?url=";
     const vid = document.getElementById("vid");
     const logEl = document.getElementById("log");
     const log = msg => {
@@ -38,6 +39,7 @@
     let mediaSource = null;
     let sourceBuffer = null;
     let pumping = false;
+    let pumpPromise = Promise.resolve();
     let stopped = false;
     let seeking = false;
     let workerBlobUrl = null;
@@ -46,7 +48,11 @@
     async function cleanup() {
       stopped = true;
       pumping = false;
+      seeking = false;
+      try { await pumpPromise; } catch (e) {}
       if (remuxer) { try { await remuxer.destroy(); } catch (e) {} remuxer = null; }
+      vid.onseeking = null;
+      vid.ontimeupdate = null;
       vid.pause();
       vid.removeAttribute("src");
       vid.load();
@@ -71,34 +77,43 @@
       });
     }
 
-    async function pump() {
+    function bufferedAhead() {
+      for (let i = 0; i < vid.buffered.length; i++) {
+        if (vid.currentTime >= vid.buffered.start(i) - 0.5 && vid.currentTime <= vid.buffered.end(i)) {
+          return vid.buffered.end(i) - vid.currentTime;
+        }
+      }
+      return 0;
+    }
+
+    function pump() {
       if (pumping || stopped || seeking || !remuxer || !sourceBuffer) return;
       pumping = true;
-      try {
-        while (!stopped && !seeking && remuxer && sourceBuffer) {
-          if (mediaSource && "streaming" in mediaSource && !mediaSource.streaming) break;
-          // Keep ~25s buffered ahead
-          if (vid.buffered.length) {
-            const end = vid.buffered.end(vid.buffered.length - 1);
-            if (end - vid.currentTime > 25) {
+      pumpPromise = (async () => {
+        try {
+          while (!stopped && !seeking && remuxer && sourceBuffer) {
+            const ahead = bufferedAhead();
+            // Only pause for ManagedMediaSource endstreaming if we have >15s buffered
+            if (mediaSource && "streaming" in mediaSource && !mediaSource.streaming && ahead > 15) break;
+            if (ahead > 45) {
               await new Promise(r => setTimeout(r, 400));
               continue;
             }
+            const chunk = await remuxer.read();
+            if (stopped || seeking) break;
+            if (chunk.data?.byteLength) await appendBuf(chunk.data);
+            if (chunk.finished) {
+              log("Stream finished.");
+              if (mediaSource?.readyState === "open") mediaSource.endOfStream();
+              break;
+            }
           }
-          const chunk = await remuxer.read();
-          if (stopped || seeking) break;
-          if (chunk.data?.byteLength) await appendBuf(chunk.data);
-          if (chunk.finished) {
-            log("Stream finished.");
-            if (mediaSource?.readyState === "open") mediaSource.endOfStream();
-            break;
-          }
+        } catch (e) {
+          if (!stopped && !seeking) log("Pump error: " + (e?.message || e));
+        } finally {
+          pumping = false;
         }
-      } catch (e) {
-        if (!stopped && !seeking) log("Pump error: " + (e?.message || e));
-      } finally {
-        pumping = false;
-      }
+      })();
     }
 
     document.getElementById("stopBtn").onclick = () => { cleanup(); log("Stopped."); };
@@ -115,52 +130,50 @@
       log("Using: " + (window.ManagedMediaSource ? "ManagedMediaSource" : "MediaSource"));
 
       try {
-log("Probing file size (Range: bytes=0-0)...");
-const PROXY = "https://vanta-proxy.jeffroygorge.workers.dev/?url=";
-let probe = await fetch(url, { headers: { Range: "bytes=0-0" } });
-const ctype = probe.headers.get("Content-Type") || "unknown";
-log(`Direct probe: HTTP ${probe.status} (${ctype})`);
+        log("Probing file size (Range: bytes=0-0)...");
+        let probe = await fetch(url, { headers: { Range: "bytes=0-0" } });
+        const ctype = probe.headers.get("Content-Type") || "unknown";
+        log(`Direct probe: HTTP ${probe.status} (${ctype})`);
 
-const readTotal = r => {
-  const cr = r.headers.get("Content-Range") || "";
-  const m = cr.match(/\/(\d+)$/);
-  if (m) return Number(m[1]);
-  const cl = Number(r.headers.get("Content-Length") || 0);
-  return (r.status === 200 && cl > 1024) ? cl : 0;
-};
+        const readTotal = r => {
+          const cr = r.headers.get("Content-Range") || "";
+          const m = cr.match(/\/(\d+)$/);
+          if (m) return Number(m[1]);
+          const cl = Number(r.headers.get("Content-Length") || 0);
+          return (r.status === 200 && cl > 1024) ? cl : 0;
+        };
 
-let contentLength = readTotal(probe);
-if (!contentLength) {
-  log("Content-Range hidden by CORS — probing 1 byte via proxy...");
-  probe = await fetch(PROXY + encodeURIComponent(url), { headers: { Range: "bytes=0-0" } });
-  contentLength = readTotal(probe);
-}
-if (!contentLength) throw new Error(`Could not determine Content-Length (HTTP ${probe.status}, ${ctype})`);
-log(`Size: ${(contentLength / 1048576).toFixed(1)} MB (HTTP ${probe.status})`);
+        let contentLength = readTotal(probe);
+        if (!contentLength) {
+          log("Content-Range hidden by CORS — probing 1 byte via proxy...");
+          probe = await fetch(PROXY + encodeURIComponent(url), { headers: { Range: "bytes=0-0" } });
+          contentLength = readTotal(probe);
+        }
+        if (!contentLength) throw new Error(`Could not determine Content-Length (HTTP ${probe.status}, ${ctype})`);
+        log(`Size: ${(contentLength / 1048576).toFixed(1)} MB (HTTP ${probe.status})`);
 
-// Verify which CDN folder serves libav.wasm before booting the worker
-let publicPath = "";
-for (const dir of ["dist", "build"]) {
-  const testUrl = `${CDN}/${dir}/libav.wasm`;
-  const r = await fetch(testUrl, { method: "HEAD" }).catch(() => null);
-  log(`WASM check ${dir}/libav.wasm: ${r ? r.status : "network error"}`);
-  if (r && r.ok) { publicPath = `${CDN}/${dir}/`; break; }
-}
-if (!publicPath) throw new Error("Could not locate libav.wasm on jsDelivr.");
+        let publicPath = "";
+        for (const dir of ["build", "dist"]) {
+          const testUrl = `${CDN}/${dir}/libav.wasm`;
+          const r = await fetch(testUrl, { method: "HEAD" }).catch(() => null);
+          log(`WASM check ${dir}/libav.wasm: ${r ? r.status : "network error"}`);
+          if (r && r.ok) { publicPath = `${CDN}/${dir}/`; break; }
+        }
+        if (!publicPath) throw new Error("Could not locate libav.wasm on jsDelivr.");
 
-const blob = new Blob([`import "${CDN}/build/worker.js";`], { type: "text/javascript" });
-workerBlobUrl = URL.createObjectURL(blob);
+        const blob = new Blob([`import "${CDN}/build/worker.js";`], { type: "text/javascript" });
+        workerBlobUrl = URL.createObjectURL(blob);
 
-log("Booting libav-wasm worker...");
-remuxer = await makeRemuxer({
-  publicPath,
-  workerUrl: workerBlobUrl,
-  workerOptions: { type: "module" },
-  length: contentLength,
-  read: (offset, size) =>
-    fetch(url, { headers: { Range: `bytes=${offset}-${offset + size - 1}` } })
-      .then(r => { if (!r.ok && r.status !== 206) throw new Error("HTTP " + r.status); return r.arrayBuffer(); })
-});
+        log("Booting libav-wasm worker...");
+        remuxer = await makeRemuxer({
+          publicPath,
+          workerUrl: workerBlobUrl,
+          workerOptions: { type: "module" },
+          length: contentLength,
+          read: (offset, size) =>
+            fetch(url, { headers: { Range: `bytes=${offset}-${offset + size - 1}` } })
+              .then(r => { if (!r.ok && r.status !== 206) throw new Error("HTTP " + r.status); return r.arrayBuffer(); })
+        });
 
         log("Parsing MKV header...");
         const { data, info, subtitles, timestampOffset } = await remuxer.init();
@@ -168,20 +181,21 @@ remuxer = await makeRemuxer({
         const mime = `video/mp4; codecs="${codecs}"`;
         log(`Codecs: ${mime}`);
         log(`Subtitles found in MKV: ${subtitles?.length || 0}`);
-              log("Video only ok? " + MS.isTypeSupported(`video/mp4; codecs="${info.output?.videoMimeType}"`));
-log("hvc1 swap ok? " + MS.isTypeSupported(`video/mp4; codecs="${(info.output?.videoMimeType || "").replace(/^hev1/, "hvc1")}"`));
-log("Audio only ok? " + MS.isTypeSupported(`audio/mp4; codecs="${info.output?.audioMimeType}"`));
+        log("Video only ok? " + MS.isTypeSupported(`video/mp4; codecs="${info.output?.videoMimeType}"`));
+        log("Audio only ok? " + MS.isTypeSupported(`audio/mp4; codecs="${info.output?.audioMimeType}"`));
         if (!MS.isTypeSupported(mime)) throw new Error("Safari rejected MIME: " + mime);
 
         mediaSource = new MS();
-        vid.disableRemotePlayback = true; // Required for iPhone ManagedMediaSource
+        vid.disableRemotePlayback = true;
         msUrl = URL.createObjectURL(mediaSource);
         vid.src = msUrl;
 
         mediaSource.addEventListener("sourceopen", async () => {
           try {
             sourceBuffer = mediaSource.addSourceBuffer(mime);
-            if (Number.isFinite(info?.duration) && info.duration > 0) mediaSource.duration = info.duration;
+            const dur = info?.duration || info?.input?.duration || info?.output?.duration;
+            if (Number.isFinite(dur) && dur > 0) mediaSource.duration = dur;
+            log(`Duration: ${dur ? Math.round(dur) + "s" : "unknown"}`);
             if (Number.isFinite(timestampOffset)) sourceBuffer.timestampOffset = timestampOffset;
             await appendBuf(data);
             log("Init segment appended. Starting playback...");
@@ -196,21 +210,26 @@ log("Audio only ok? " + MS.isTypeSupported(`audio/mp4; codecs="${info.output?.au
         mediaSource.addEventListener("endstreaming", () => { log("endstreaming (buffer full)"); });
 
         vid.onseeking = async () => {
-          vid.ontimeupdate = () => { if (!pumping && !stopped && !seeking) pump(); };
           if (!remuxer || !sourceBuffer || stopped) return;
           seeking = true;
           const target = vid.currentTime;
           log(`Seeking to ${target.toFixed(1)}s...`);
           try {
+            await pumpPromise;
             while (sourceBuffer.updating) await new Promise(r => setTimeout(r, 30));
             const res = await remuxer.seek(target);
             if (res?.data?.byteLength) await appendBuf(res.data);
+            log("Seek ready.");
           } catch (e) {
             log("Seek error: " + (e?.message || e));
           } finally {
             seeking = false;
             pump();
           }
+        };
+
+        vid.ontimeupdate = () => {
+          if (!pumping && !stopped && !seeking && bufferedAhead() < 20) pump();
         };
       } catch (e) {
         log("FAILED: " + (e?.message || e));
