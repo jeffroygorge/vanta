@@ -3,7 +3,7 @@
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover" />
-  <title>Vanta MKV WASM Test 4</title>
+  <title>Vanta MKV WASM Test 5</title>
   <style>
     body { margin: 0; padding: 16px; background: #0b0c16; color: #f8fafc; font-family: -apple-system, sans-serif; }
     input { width: 100%; box-sizing: border-box; padding: 12px; border-radius: 10px; border: 1px solid #334155; background: #141624; color: #fff; font-size: 14px; margin-bottom: 10px; }
@@ -14,7 +14,7 @@
   </style>
 </head>
 <body>
-  <h3 style="margin:0 0 10px;">Vanta MKV WASM Test 4</h3>
+  <h3 style="margin:0 0 10px;">Vanta MKV WASM Test 5</h3>
   <input id="urlIn" type="url" placeholder="Paste direct TorBox .mkv URL here..." />
   <div>
     <button id="playBtn">Play MKV</button>
@@ -111,9 +111,6 @@
       logEl.textContent = "Starting...";
 
       const MS = window.ManagedMediaSource || window.MediaSource;
-      log("Video only ok? " + MS.isTypeSupported(`video/mp4; codecs="${info.output?.videoMimeType}"`));
-log("hvc1 swap ok? " + MS.isTypeSupported(`video/mp4; codecs="${(info.output?.videoMimeType || "").replace(/^hev1/, "hvc1")}"`));
-log("Audio only ok? " + MS.isTypeSupported(`audio/mp4; codecs="${info.output?.audioMimeType}"`));
       if (!MS) return log("ERROR: Neither ManagedMediaSource nor MediaSource is supported.");
       log("Using: " + (window.ManagedMediaSource ? "ManagedMediaSource" : "MediaSource"));
 
@@ -171,6 +168,9 @@ remuxer = await makeRemuxer({
         const mime = `video/mp4; codecs="${codecs}"`;
         log(`Codecs: ${mime}`);
         log(`Subtitles found in MKV: ${subtitles?.length || 0}`);
+              log("Video only ok? " + MS.isTypeSupported(`video/mp4; codecs="${info.output?.videoMimeType}"`));
+log("hvc1 swap ok? " + MS.isTypeSupported(`video/mp4; codecs="${(info.output?.videoMimeType || "").replace(/^hev1/, "hvc1")}"`));
+log("Audio only ok? " + MS.isTypeSupported(`audio/mp4; codecs="${info.output?.audioMimeType}"`));
         if (!MS.isTypeSupported(mime)) throw new Error("Safari rejected MIME: " + mime);
 
         mediaSource = new MS();
