@@ -1,4 +1,4 @@
-// mkv-engine.js (v0.28.11 — CORS Proxy Fallback, Redirect Range Fix & Safe Startup Buffer)
+// mkv-engine.js (v0.28.8 — Reject Non-Range 200 OK & AbortController Cleanup)
 import { makeRemuxer } from "./libav/index.js";
 
 const LIBAV_BASE = new URL("./libav/", import.meta.url).href;
@@ -6,7 +6,6 @@ const WORKER_URL = new URL("./libav/worker.js", import.meta.url).href;
 const PLAYBACK_BLOCK_SIZE = 256 * 1024; // 256 KB sequential read-ahead ONLY after init()
 const MAX_CACHED_BLOCKS = 4;            // Up to 1 MB in-memory LRU cache
 const MAX_BUFFERED_AHEAD_SEC = 24;      // Keep ahead buffer compact on iPhone
-const MAX_STARTUP_BYTES = 15 * 1024 * 1024; // Hard cap before playback starts to prevent iOS OOM
 const PARSE_TIMEOUT_MS = 25000;         // Give large MKVs up to 25s to parse headers/Cues
 
 export function isMkvWasmSupported() {
@@ -71,28 +70,14 @@ export async function createMkvPlayer(videoEl, opts = {}) {
   let initReadCount = 0;
   let initBytesRead = 0;
   let lastReadInfo = "none";
-  let pumpChunkCount = 0;
-  let startupBytesAppended = 0;
-  let snappedToStart = false;
 
-  const formatBuffered = () => {
-    const parts = [];
-    for (let i = 0; i < videoEl.buffered.length; i++) {
-      parts.push(`${videoEl.buffered.start(i).toFixed(2)}-${videoEl.buffered.end(i).toFixed(2)}s`);
-    }
-    return parts.length ? parts.join(", ") : "empty";
-  };
-
-  // Measure total buffered duration ahead of currentTime across all ranges so pump() can never run away
   const bufferedAhead = () => {
-    let total = 0;
-    const t = videoEl.currentTime || 0;
     for (let i = 0; i < videoEl.buffered.length; i++) {
-      const s = videoEl.buffered.start(i);
-      const e = videoEl.buffered.end(i);
-      if (e > t) total += e - Math.max(s, t);
+      if (videoEl.currentTime >= videoEl.buffered.start(i) - 0.5 && videoEl.currentTime <= videoEl.buffered.end(i)) {
+        return videoEl.buffered.end(i) - videoEl.currentTime;
+      }
     }
-    return total;
+    return 0;
   };
 
   const waitUpdating = () => new Promise(resolve => {
@@ -153,33 +138,9 @@ export async function createMkvPlayer(videoEl, opts = {}) {
             await new Promise(r => setTimeout(r, 450));
             continue;
           }
-          // Hard RAM safety cap if video hasn't started advancing yet
-          if (videoEl.currentTime < 0.1 && startupBytesAppended >= MAX_STARTUP_BYTES) {
-            console.warn(`[MKV] Startup buffer cap hit (${Math.round(startupBytesAppended / 1048576)} MB) | buffered=${formatBuffered()} | readyState=${videoEl.readyState}`);
-            await new Promise(r => setTimeout(r, 600));
-            continue;
-          }
           const chunk = await remuxer.read();
           if (stopped || seeking) break;
-          if (chunk.data?.byteLength) {
-            await appendBuf(chunk.data);
-            pumpChunkCount++;
-            if (videoEl.currentTime < 0.1) startupBytesAppended += chunk.data.byteLength;
-
-            // Snap past any leading keyframe gap so playback can start immediately
-            if (!snappedToStart && videoEl.buffered.length > 0) {
-              const firstStart = videoEl.buffered.start(0);
-              if (firstStart > 0.05 && videoEl.currentTime < firstStart) {
-                console.log(`[MKV] Snapping currentTime 0 -> ${firstStart.toFixed(2)}s to skip leading gap`);
-                videoEl.currentTime = firstStart;
-              }
-              snappedToStart = true;
-            }
-
-            if (pumpChunkCount <= 2) {
-              console.log(`[MKV] Pump chunk #${pumpChunkCount} (${Math.round(chunk.data.byteLength / 1024)} KB) | buffered=${formatBuffered()} | readyState=${videoEl.readyState}`);
-            }
-          }
+          if (chunk.data?.byteLength) await appendBuf(chunk.data);
           if (chunk.finished) {
             if (mediaSource?.readyState === "open") {
               await waitUpdating();
@@ -258,52 +219,17 @@ export async function createMkvPlayer(videoEl, opts = {}) {
         return m ? Number(m[1]) : 0;
       };
 
-      let mediaUrl = url;
-      let useProxy = false;
-      const buildUrl = target => (useProxy && proxyUrl) ? (proxyUrl + encodeURIComponent(target)) : target;
+      const probe = await fetch(url, {
+        headers: { Range: "bytes=0-0" },
+        signal: abortCtrl.signal
+      });
+      cancelBody(probe);
 
-      let probe = null;
-      try {
-        probe = await fetch(mediaUrl, {
-          headers: { Range: "bytes=0-1023" },
-          signal: abortCtrl.signal
-        });
-        cancelBody(probe);
-
-        // Safari strips Range headers across cross-origin 302 redirects (e.g. add-on -> debrid CDN).
-        // Capture the final CDN URL and re-probe it directly so Range is preserved.
-        if (probe.url && probe.url !== mediaUrl) {
-          mediaUrl = probe.url;
-          if (probe.status === 200) {
-            console.log("[MKV] Redirected to final CDN URL; re-probing with Range...");
-            probe = await fetch(mediaUrl, {
-              headers: { Range: "bytes=0-1023" },
-              signal: abortCtrl.signal
-            });
-            cancelBody(probe);
-          }
-        }
-      } catch (directErr) {
-        if (directErr?.name === "AbortError") throw directErr;
-        if (!proxyUrl) {
-          const err = new Error("SAFE_MODE_CORS_BLOCKED");
-          err.code = "SAFE_MODE_CORS_BLOCKED";
-          throw err;
-        }
-        console.log("[MKV] Direct probe blocked (CORS/network); retrying via proxy...");
-        useProxy = true;
-        probe = await fetch(buildUrl(mediaUrl), {
-          headers: { Range: "bytes=0-1023" },
-          signal: abortCtrl.signal
-        });
-        cancelBody(probe);
-      }
-
-      // Immediately reject servers that still ignore Range headers (200 OK instead of 206 Partial Content)
+      // Immediately reject servers that ignore Range headers (200 OK instead of 206 Partial Content)
       if (probe.status === 200) {
         const err = new Error("RANGE_NOT_SUPPORTED");
         err.code = "RANGE_NOT_SUPPORTED";
-        console.warn(`[MKV] Server ignored Range header even on final URL (HTTP 200, proxy=${useProxy}, redirected=${probe.redirected}, len=${probe.headers.get("Content-Length") || "?"})`);
+        console.warn(`[MKV] Server ignored Range header (HTTP 200, len=${probe.headers.get("Content-Length") || "?"}) — aborting to prevent OOM`);
         throw err;
       }
       if (probe.status !== 206) {
@@ -311,7 +237,7 @@ export async function createMkvPlayer(videoEl, opts = {}) {
       }
 
       contentLength = readContentRangeTotal(probe);
-      let lengthSource = contentLength ? (useProxy ? "proxyContent-Range" : "Content-Range") : "";
+      let lengthSource = contentLength ? "Content-Range" : "";
 
       // Prefer exact videoSize from Stremio metadata when Content-Range is hidden by CORS
       if (!contentLength && Number.isFinite(knownLength) && knownLength > 1024) {
@@ -320,8 +246,8 @@ export async function createMkvPlayer(videoEl, opts = {}) {
       }
 
       // Only fall back to 1-byte proxy probe when Safe Mode is OFF (proxyUrl is non-empty)
-      if (!contentLength && proxyUrl && !useProxy) {
-        const proxyProbe = await fetch(proxyUrl + encodeURIComponent(mediaUrl), {
+      if (!contentLength && proxyUrl) {
+        const proxyProbe = await fetch(proxyUrl + encodeURIComponent(url), {
           headers: { Range: "bytes=0-0" },
           signal: abortCtrl.signal
         });
@@ -332,7 +258,7 @@ export async function createMkvPlayer(videoEl, opts = {}) {
         }
       }
 
-      console.log(`[MKV] Probe ok in ${Math.round(performance.now() - tStart)}ms | status=${probe.status} | proxy=${useProxy} | len=${contentLength} (${lengthSource || "none"})`);
+      console.log(`[MKV] Probe ok in ${Math.round(performance.now() - tStart)}ms | status=${probe.status} | len=${contentLength} (${lengthSource || "none"})`);
 
       if (!contentLength) {
         const err = new Error(proxyUrl ? "PROBE_FAILED" : "SAFE_MODE_PROBE_BLOCKED");
@@ -341,21 +267,10 @@ export async function createMkvPlayer(videoEl, opts = {}) {
       }
 
       const fetchRangeBuffer = async (start, end, expectedSize) => {
-        let res;
-        try {
-          res = await fetch(buildUrl(mediaUrl), {
-            headers: { Range: `bytes=${start}-${end}` },
-            signal: abortCtrl.signal
-          });
-        } catch (err) {
-          if (err?.name === "AbortError" || useProxy || !proxyUrl) throw err;
-          console.log("[MKV] Direct range read failed (CORS); switching to proxy...");
-          useProxy = true;
-          res = await fetch(buildUrl(mediaUrl), {
-            headers: { Range: `bytes=${start}-${end}` },
-            signal: abortCtrl.signal
-          });
-        }
+        const res = await fetch(url, {
+          headers: { Range: `bytes=${start}-${end}` },
+          signal: abortCtrl.signal
+        });
         if (res.status === 200 && expectedSize < contentLength) {
           cancelBody(res);
           const err = new Error("RANGE_NOT_SUPPORTED");
