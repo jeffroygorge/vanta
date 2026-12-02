@@ -2473,8 +2473,19 @@
       toastTimer = setTimeout(() => el.classList.add("hidden"), ms);
     }
 
-    // --- Dynamic iOS App Icon Generator (Frosted Glass V Default) ---
-    function generateAppIcon(style = "vanta") {
+        function generateAppIcon(style = "vanta") {
+      let link = document.querySelector("link[rel='apple-touch-icon']");
+      if (!link) {
+        link = document.createElement("link");
+        link.rel = "apple-touch-icon";
+        document.head.appendChild(link);
+      }
+
+      if (style === "vanta" || style === "alder") {
+        link.href = "./icon.png";
+        return;
+      }
+
       const c = document.createElement("canvas");
       c.width = 512;
       c.height = 512;
@@ -2496,46 +2507,7 @@
       grad.addColorStop(0.72, "#6366f1");
       grad.addColorStop(1, "#38bdf8");
 
-      if (style === "vanta" || style === "alder") {
-        // Frosted translucent glass V with refraction highlight
-        ctx.save();
-        ctx.shadowColor = "rgba(129, 140, 248, 0.55)";
-        ctx.shadowBlur = 28;
-        ctx.beginPath();
-        ctx.moveTo(126, 134);
-        ctx.lineTo(206, 134);
-        ctx.lineTo(256, 304);
-        ctx.lineTo(306, 134);
-        ctx.lineTo(386, 134);
-        ctx.lineTo(292, 384);
-        ctx.lineTo(220, 384);
-        ctx.closePath();
-        ctx.fillStyle = grad;
-        ctx.globalAlpha = 0.88;
-        ctx.fill();
-        ctx.globalAlpha = 0.55;
-        ctx.lineWidth = 5;
-        ctx.strokeStyle = "#ffffff";
-        ctx.stroke();
-        ctx.restore();
-
-        // Inner glass bevel sheen
-        const sheen = ctx.createLinearGradient(140, 134, 340, 360);
-        sheen.addColorStop(0, "rgba(255,255,255,0.38)");
-        sheen.addColorStop(0.5, "rgba(255,255,255,0.04)");
-        sheen.addColorStop(1, "rgba(56,189,248,0.28)");
-        ctx.beginPath();
-        ctx.moveTo(140, 144);
-        ctx.lineTo(198, 144);
-        ctx.lineTo(256, 326);
-        ctx.lineTo(314, 144);
-        ctx.lineTo(372, 144);
-        ctx.lineTo(286, 374);
-        ctx.lineTo(226, 374);
-        ctx.closePath();
-        ctx.fillStyle = sheen;
-        ctx.fill();
-      } else if (style === "rings") {
+      if (style === "rings") {
         ctx.beginPath();
         ctx.arc(256, 256, 148, 0, Math.PI * 2);
         ctx.lineWidth = 28;
@@ -2567,14 +2539,9 @@
         ctx.fill();
       }
 
-      let link = document.querySelector("link[rel='apple-touch-icon']");
-      if (!link) {
-        link = document.createElement("link");
-        link.rel = "apple-touch-icon";
-        document.head.appendChild(link);
-      }
       link.href = c.toDataURL("image/png");
     }
+
 
     // --- IndexedDB & OPFS (1 GB+ Disk-Backed Files) ---
     function openDownloadsDB() {
