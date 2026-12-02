@@ -6809,6 +6809,10 @@
     });
 
     video.addEventListener("playing", () => {
+      clearTimeout(watchdog);
+      playerOverlay.classList.add("is-playing");
+      updatePlayPauseIcon();
+      scheduleHudHide();
       updateSubtitlePositionForVideoBox();
       // Auto-skip audio-only black-screen streams (unsupported video codec like hev1/AV1/DV)
       if (playContext?.isOffline || playContext?.isLive) return;
