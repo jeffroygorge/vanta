@@ -1,4 +1,4 @@
-const CACHE_NAME = "vanta-v0.28.7";
+const CACHE_NAME = "vanta-v0.28.11";
 const PRECACHE_ASSETS = [
   "/",
   "/index.html",
