@@ -1,4 +1,4 @@
-// mkv-engine.js (v0.28.8 — Reject Non-Range 200 OK & AbortController Cleanup)
+// mkv-engine.js (v0.28.9 — Follow Redirect Before Range Probe + Use Final CDN URL)
 import { makeRemuxer } from "./libav/index.js";
 
 const LIBAV_BASE = new URL("./libav/", import.meta.url).href;
@@ -219,17 +219,32 @@ export async function createMkvPlayer(videoEl, opts = {}) {
         return m ? Number(m[1]) : 0;
       };
 
-      const probe = await fetch(url, {
-        headers: { Range: "bytes=0-0" },
+      let mediaUrl = url;
+      let probe = await fetch(mediaUrl, {
+        headers: { Range: "bytes=0-1023" },
         signal: abortCtrl.signal
       });
       cancelBody(probe);
 
-      // Immediately reject servers that ignore Range headers (200 OK instead of 206 Partial Content)
+      // Safari strips Range headers across cross-origin 302 redirects (e.g. add-on -> debrid CDN).
+      // Capture the final CDN URL and re-probe it directly so Range is preserved.
+      if (probe.url && probe.url !== mediaUrl) {
+        mediaUrl = probe.url;
+        if (probe.status === 200) {
+          console.log("[MKV] Redirected to final CDN URL; re-probing with Range...");
+          probe = await fetch(mediaUrl, {
+            headers: { Range: "bytes=0-1023" },
+            signal: abortCtrl.signal
+          });
+          cancelBody(probe);
+        }
+      }
+
+      // Immediately reject servers that still ignore Range headers (200 OK instead of 206 Partial Content)
       if (probe.status === 200) {
         const err = new Error("RANGE_NOT_SUPPORTED");
         err.code = "RANGE_NOT_SUPPORTED";
-        console.warn(`[MKV] Server ignored Range header (HTTP 200, len=${probe.headers.get("Content-Length") || "?"}) — aborting to prevent OOM`);
+        console.warn(`[MKV] Server ignored Range header even on final URL (HTTP 200, redirected=${probe.redirected}, len=${probe.headers.get("Content-Length") || "?"})`);
         throw err;
       }
       if (probe.status !== 206) {
@@ -247,7 +262,7 @@ export async function createMkvPlayer(videoEl, opts = {}) {
 
       // Only fall back to 1-byte proxy probe when Safe Mode is OFF (proxyUrl is non-empty)
       if (!contentLength && proxyUrl) {
-        const proxyProbe = await fetch(proxyUrl + encodeURIComponent(url), {
+        const proxyProbe = await fetch(proxyUrl + encodeURIComponent(mediaUrl), {
           headers: { Range: "bytes=0-0" },
           signal: abortCtrl.signal
         });
@@ -267,7 +282,7 @@ export async function createMkvPlayer(videoEl, opts = {}) {
       }
 
       const fetchRangeBuffer = async (start, end, expectedSize) => {
-        const res = await fetch(url, {
+        const res = await fetch(mediaUrl, {
           headers: { Range: `bytes=${start}-${end}` },
           signal: abortCtrl.signal
         });
