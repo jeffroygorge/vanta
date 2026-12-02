@@ -1,4 +1,4 @@
-// mkv-engine.js (v0.28.9 — Follow Redirect Before Range Probe + Use Final CDN URL)
+// mkv-engine.js (v0.28.10 — Safe bufferedAhead, Leading Gap Snap & 15 MB Startup Cap)
 import { makeRemuxer } from "./libav/index.js";
 
 const LIBAV_BASE = new URL("./libav/", import.meta.url).href;
@@ -6,6 +6,7 @@ const WORKER_URL = new URL("./libav/worker.js", import.meta.url).href;
 const PLAYBACK_BLOCK_SIZE = 256 * 1024; // 256 KB sequential read-ahead ONLY after init()
 const MAX_CACHED_BLOCKS = 4;            // Up to 1 MB in-memory LRU cache
 const MAX_BUFFERED_AHEAD_SEC = 24;      // Keep ahead buffer compact on iPhone
+const MAX_STARTUP_BYTES = 15 * 1024 * 1024; // Hard cap before playback starts to prevent iOS OOM
 const PARSE_TIMEOUT_MS = 25000;         // Give large MKVs up to 25s to parse headers/Cues
 
 export function isMkvWasmSupported() {
@@ -70,14 +71,28 @@ export async function createMkvPlayer(videoEl, opts = {}) {
   let initReadCount = 0;
   let initBytesRead = 0;
   let lastReadInfo = "none";
+  let pumpChunkCount = 0;
+  let startupBytesAppended = 0;
+  let snappedToStart = false;
 
-  const bufferedAhead = () => {
+  const formatBuffered = () => {
+    const parts = [];
     for (let i = 0; i < videoEl.buffered.length; i++) {
-      if (videoEl.currentTime >= videoEl.buffered.start(i) - 0.5 && videoEl.currentTime <= videoEl.buffered.end(i)) {
-        return videoEl.buffered.end(i) - videoEl.currentTime;
-      }
+      parts.push(`${videoEl.buffered.start(i).toFixed(2)}-${videoEl.buffered.end(i).toFixed(2)}s`);
     }
-    return 0;
+    return parts.length ? parts.join(", ") : "empty";
+  };
+
+  // Measure total buffered duration ahead of currentTime across all ranges so pump() can never run away
+  const bufferedAhead = () => {
+    let total = 0;
+    const t = videoEl.currentTime || 0;
+    for (let i = 0; i < videoEl.buffered.length; i++) {
+      const s = videoEl.buffered.start(i);
+      const e = videoEl.buffered.end(i);
+      if (e > t) total += e - Math.max(s, t);
+    }
+    return total;
   };
 
   const waitUpdating = () => new Promise(resolve => {
@@ -138,9 +153,33 @@ export async function createMkvPlayer(videoEl, opts = {}) {
             await new Promise(r => setTimeout(r, 450));
             continue;
           }
+          // Hard RAM safety cap if video hasn't started advancing yet
+          if (videoEl.currentTime < 0.1 && startupBytesAppended >= MAX_STARTUP_BYTES) {
+            console.warn(`[MKV] Startup buffer cap hit (${Math.round(startupBytesAppended / 1048576)} MB) | buffered=${formatBuffered()} | readyState=${videoEl.readyState}`);
+            await new Promise(r => setTimeout(r, 600));
+            continue;
+          }
           const chunk = await remuxer.read();
           if (stopped || seeking) break;
-          if (chunk.data?.byteLength) await appendBuf(chunk.data);
+          if (chunk.data?.byteLength) {
+            await appendBuf(chunk.data);
+            pumpChunkCount++;
+            if (videoEl.currentTime < 0.1) startupBytesAppended += chunk.data.byteLength;
+
+            // Snap past any leading keyframe gap so playback can start immediately
+            if (!snappedToStart && videoEl.buffered.length > 0) {
+              const firstStart = videoEl.buffered.start(0);
+              if (firstStart > 0.05 && videoEl.currentTime < firstStart) {
+                console.log(`[MKV] Snapping currentTime 0 -> ${firstStart.toFixed(2)}s to skip leading gap`);
+                videoEl.currentTime = firstStart;
+              }
+              snappedToStart = true;
+            }
+
+            if (pumpChunkCount <= 2) {
+              console.log(`[MKV] Pump chunk #${pumpChunkCount} (${Math.round(chunk.data.byteLength / 1024)} KB) | buffered=${formatBuffered()} | readyState=${videoEl.readyState}`);
+            }
+          }
           if (chunk.finished) {
             if (mediaSource?.readyState === "open") {
               await waitUpdating();
