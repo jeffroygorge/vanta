@@ -6765,6 +6765,7 @@
 
     // --- Video Events, Black-Screen Detection & Watch Progress Sync ---
     video.addEventListener("loadedmetadata", () => {
+      if (activeMkvPlayer || manualStreamMode || playContext?.isOffline || playContext?.isLive) return;
       updateSubtitlePositionForVideoBox();
       if (video.textTracks) {
         for (let i = 0; i < video.textTracks.length; i++) {
@@ -6781,6 +6782,7 @@
     });
 
     video.addEventListener("canplay", () => {
+      if (activeMkvPlayer || manualStreamMode || playContext?.isOffline || playContext?.isLive) return;
       if (playContext?.sessionId && playContext.sessionId !== playbackSessionId) return;
       if (!manualStreamMode && !playContext?.isOffline && !playContext?.isLive && Number.isFinite(video.duration) && video.duration > 0 && video.duration < MIN_VALID_DURATION_SEC) return;
       clearTimeout(watchdog);
