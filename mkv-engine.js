@@ -2,7 +2,7 @@
 import { makeRemuxer } from "./libav/index.js";
 
 const LIBAV_BASE = new URL("./libav/", import.meta.url).href;
-const WORKER_URL = new URL("./libav/worker.js", import.meta.url).href;
+const WORKER_URL = new URL("./libav/worker.js?v=nojpsi", import.meta.url).href;
 const PLAYBACK_BLOCK_SIZE = 256 * 1024; // 256 KB sequential read-ahead ONLY after init()
 const MAX_CACHED_BLOCKS = 4;            // Up to 1 MB in-memory LRU cache
 const MAX_BUFFERED_AHEAD_SEC = 24;      // Keep ahead buffer compact on iPhone
