@@ -2690,7 +2690,7 @@
   </div>
 
   <script>
-    const APP_VERSION = "v0.3.7";
+    const APP_VERSION = "v0.3.8";
 
     // --- Persistent Crash Log Ring Buffer (survives iOS Jetsam reloads) ---
     const CRASH_LOG_KEY = "vanta_crash_log";
@@ -7308,7 +7308,7 @@
       });
     }
 
-    async function playOfflineDownload(record) {
+    async function playOfflineDownload(record, opts = {}) {
       let blobOrFile = record.blob;
       if (record.opfsFile) {
         try {
@@ -7324,9 +7324,15 @@
       const isOfflineMkv = Boolean(record.isMkv || record.opfsFile?.endsWith(".mkv")) && isMkvWasmSupported();
       const objectUrl = isOfflineMkv ? null : URL.createObjectURL(blobOrFile);
       const mySession = ++playbackSessionId;
-      playContext = { item: null, type: "offline", videoId: record.videoId, title: record.title, isOffline: true, isLive: false, objectUrl, sessionId: mySession };
+      playContext = {
+        item: null, type: "offline", videoId: record.videoId, title: record.title,
+        isOffline: true, isLive: false, objectUrl, sessionId: mySession,
+        offlineRecord: record, mkvDecodeRecoveredAt: opts.recoveredAt || 0
+      };
       const savedPos = getOfflineProgress(record.videoId);
-      resumeSeconds = (savedPos && savedPos.time > 5 && (!savedPos.duration || savedPos.time < savedPos.duration * 0.95)) ? savedPos.time : 0;
+      resumeSeconds = Number.isFinite(opts.resumeOverrideSec)
+        ? Math.max(0, Math.floor(opts.resumeOverrideSec))
+        : ((savedPos && savedPos.time > 5 && (!savedPos.duration || savedPos.time < savedPos.duration * 0.95)) ? savedPos.time : 0);
       lastOfflineSaveMs = 0;
       userTouchedSubtitles = false;
       allFoundStreams = [];
@@ -8704,6 +8710,27 @@
       console.error("[Vanta Video Error]", { code: errCode, message: errMsg, container: currentPlayingStream?._container, isMkv: wasMkv, offline: Boolean(playContext?.isOffline) });
       clearTimeout(watchdog);
       clearTimeout(videoCheckTimer);
+
+      // Auto-recover from transient Safari ManagedMediaSource MEDIA_ERR_DECODE (code 3) after rapid MKV seeks
+      const now = Date.now();
+      const canRecoverMkv = wasMkv && errCode === 3 && playContext && (now - (playContext.mkvDecodeRecoveredAt || 0) > 15000);
+      if (canRecoverMkv) {
+        const targetSec = Number.isFinite(video.currentTime) && video.currentTime > 1 ? Math.floor(video.currentTime) : 0;
+        console.warn(`[Vanta] Auto-recovering MKV MEDIA_ERR_DECODE at ${targetSec}s...`);
+        showToast("Recovering playback...", 1800);
+        if (playContext.isOffline && playContext.offlineRecord) {
+          const rec = playContext.offlineRecord;
+          destroyMkvPlayer().then(() => playOfflineDownload(rec, { resumeOverrideSec: targetSec, recoveredAt: now }));
+          return;
+        }
+        if (!playContext.isOffline && currentPlayingStream) {
+          playContext.mkvDecodeRecoveredAt = now;
+          resumeSeconds = targetSec;
+          playSpecificStream(currentPlayingStream, "Recovering playback...", !manualStreamMode);
+          return;
+        }
+      }
+
       if (wasMkv) destroyMkvPlayer();
       if (playContext?.isOffline) {
         playerOverlay.classList.remove("is-playing");
