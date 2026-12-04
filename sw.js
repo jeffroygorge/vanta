@@ -9,7 +9,7 @@ const PRECACHE_ASSETS = [
   "/libav/libav.wasm",
   "/libav/libav-jspi.wasm"
 ];
-
+const WORKER_URL = new URL("./libav/worker.js?v=nojpsi", import.meta.url).href;
 self.addEventListener("install", event => {
   event.waitUntil(
     caches.open(CACHE_NAME)
