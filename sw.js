@@ -1,4 +1,9 @@
-const CACHE_NAME = "vanta-v0.3.19";
+const CACHE_NAME = "vanta-v0.4";
+
+self.addEventListener("fetch", event => {
+  if (event.request.headers.has("range")) return;
+  // ...existing handler
+});
 const PRECACHE_ASSETS = [
   "/",
   "/index.html",
