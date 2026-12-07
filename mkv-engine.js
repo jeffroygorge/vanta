@@ -1,4 +1,4 @@
-// mkv-engine.js (v0.4.10-r7 — Libav Fallback Fix for E-AC-3, Fresh MediaSource on Seek, Frozen-Frame Auto-Recovery)
+// mkv-engine.js (v0.4.10-r8 — Forward-Gap Recovery & Runaway-Pump Guard, Clean +10s Freeze Watchdog)
 
 const MEDIABUNNY_URLS = [
   "https://esm.run/mediabunny",
@@ -1163,6 +1163,8 @@ async function createMediabunnyMkvPlayer(videoEl, opts, byteSource, abortCtrl) {
   let lastFrameCheckVideoT = -1;
   let lastFrameCheckTotal = -1;
   let lastFreezeRecoverAt = 0;
+  let lastGapRecoverT = -1;
+  let lastGapRecoverAt = 0;
 
   const resetFrameFreezeWatch = () => {
     lastFrameCheckVideoT = -1;
@@ -1589,9 +1591,44 @@ async function createMediabunnyMkvPlayer(videoEl, opts, byteSource, abortCtrl) {
         while (!stopped && !seeking && output && isMsOpen()) {
           await evictBehind();
           if (stopped || seeking || !isMsOpen()) break;
+          const curT = videoEl.currentTime || 0;
           const ahead = bufferedAhead();
           const isHeavy = lastChunkKB >= HEAVY_CHUNK_KB;
           const maxAhead = isHeavy ? 8 : MAX_BUFFERED_AHEAD_SEC;
+
+          // Guard against unbuffered forward gaps: if SourceBuffer already has data well past currentTime while ahead is 0,
+          // pumping further ahead can never fill the hole at currentTime -> recover or hop across immediately.
+          if (videoEl.buffered.length > 0 && curT > 1) {
+            const furthestEnd = videoEl.buffered.end(videoEl.buffered.length - 1);
+            if (ahead < 0.5 && furthestEnd > curT + 2.0) {
+              let nextRangeStart = null;
+              for (let i = 0; i < videoEl.buffered.length; i++) {
+                const s = videoEl.buffered.start(i);
+                if (s > curT + 0.35) {
+                  nextRangeStart = s;
+                  break;
+                }
+              }
+              if (nextRangeStart !== null) {
+                const gapSec = nextRangeStart - curT;
+                const recentlyRetriedHere = lastGapRecoverT >= 0 && Math.abs(curT - lastGapRecoverT) < 3.0 && (Date.now() - lastGapRecoverAt) < 15000;
+                if (gapSec <= 2.5 || recentlyRetriedHere) {
+                  console.warn(`[MKV:MB] Bridging unbuffered gap (${curT.toFixed(2)}s -> ${nextRangeStart.toFixed(2)}s, ${gapSec.toFixed(1)}s)`);
+                  coldSeekTarget = nextRangeStart + 0.05;
+                  videoEl.currentTime = coldSeekTarget;
+                } else {
+                  lastGapRecoverT = curT;
+                  lastGapRecoverAt = Date.now();
+                  console.warn(`[MKV:MB] Unbuffered gap at ${curT.toFixed(2)}s (next buffered=${nextRangeStart.toFixed(2)}s); remounting MediaSource to fill gap`);
+                  setTimeout(() => recoverFromNetworkDrop(), 0);
+                }
+                break;
+              }
+            }
+            // Absolute runaway-pump ceiling so pump() can never buffer minutes ahead of currentTime
+            if ((furthestEnd - curT) > (maxAhead + 18)) break;
+          }
+
           if (mediaSource && "streaming" in mediaSource && !mediaSource.streaming && ahead > Math.min(10, maxAhead)) break;
 
           // When a heavy 4K chunk is already staged in JS RAM, wait until <= 4s buffered before appending it to Safari's SourceBuffer
@@ -1815,13 +1852,15 @@ async function createMediabunnyMkvPlayer(videoEl, opts, byteSource, abortCtrl) {
       const curT = videoEl.currentTime || 0;
       const totalFrames = videoEl.getVideoPlaybackQuality()?.totalVideoFrames;
       if (Number.isFinite(totalFrames)) {
-        if (lastFrameCheckVideoT < 0 || curT < lastFrameCheckVideoT) {
+        const dtVideo = curT - lastFrameCheckVideoT;
+        if (lastFrameCheckVideoT < 0 || dtVideo < 0 || dtVideo > 6.0) {
+          // Reset baseline on first check, rewind, or instant +10s tap
           lastFrameCheckVideoT = curT;
           lastFrameCheckTotal = totalFrames;
         } else if (totalFrames > lastFrameCheckTotal) {
           lastFrameCheckVideoT = curT;
           lastFrameCheckTotal = totalFrames;
-        } else if ((curT - lastFrameCheckVideoT) >= 3.5 && (Date.now() - lastFreezeRecoverAt) > 10000) {
+        } else if (dtVideo >= 3.5 && (Date.now() - lastFreezeRecoverAt) > 10000) {
           lastFreezeRecoverAt = Date.now();
           resetFrameFreezeWatch();
           console.warn(`[MKV:MB] Video decoder frozen (t advanced 3.5s with frames stuck at ${totalFrames}); remounting MediaSource at ${curT.toFixed(1)}s`);
