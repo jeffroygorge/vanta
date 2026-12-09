@@ -1,0 +1,52 @@
+# Vanta
+
+A serverless, zero-build **Bring-Your-Own-Content (BYOC)** media streaming Progressive Web App (PWA) built specifically for **iOS & iPadOS Safari**.
+
+Connect your own Stremio account or custom Stremio-compatible add-ons to stream movies, series, and live channels, remux MKVs directly in the browser, download multi-gigabyte files offline, and host peer-to-peer Watch Parties—all from a static site with no backend server required.
+
+---
+
+## Features
+
+### In-Browser MKV Playback (`mkv-engine.js`)
+* **Zero-server MKV remuxing:** Remuxes MKV streams on the fly into fragmented MP4 for Safari's `ManagedMediaSource` / `MediaSource`.
+* **Hybrid engine:** Uses **Mediabunny** (pure JS, zero WASM heap overhead) by default and automatically falls back to **`libav-wasm`** only when audio transcoding (e.g., DTS / TrueHD) or container repair is needed.
+* **Audio & playback polish:** Multi-track audio switching, guarded sample-accurate audio timestamp snapping (eliminating Matroska 1 ms rounding clicks on AAC/MP3), and embedded Matroska chapter scanning for **Skip Intro / Skip Recap / Outro**.
+* **External player handoff:** One-tap handoff to **VLC**, **Outplayer**, **Infuse**, or **VidHub**.
+
+### Offline Downloads (OPFS)
+* **Disk-backed multi-GB downloads:** Streams chunks inside a Web Worker directly to the browser's **Origin Private File System (`FileSystemSyncAccessHandle`)** to avoid iOS Safari RAM limits.
+* **Queue, pause & resume:** Sequential download queue, pause/resume support for interrupted transfers, unique per-download filenames (atomic replacement), and automatic subtitle bundling.
+* **Built-in preview player:** Preview streams, inspect audio tracks, and check bundled subtitles before downloading.
+* **Local file playback:** Open `.mp4`, `.mkv`, `.mov`, or `.webm` files directly from the iOS Files app.
+
+### Serverless Watch Party
+* **Peer-to-peer sync:** Powered by WebRTC via **Trystero**—no central room server.
+* **Room controls:** 6-character room codes, shareable invite links, guest **"I'm Ready"** confirmation, optional guest playback controls, automatic join-order host transfer if the host leaves, and manual **"Make Host"** handoff.
+
+### Native-Style iOS & iPadOS Experience
+* **Fluid navigation:** Edge swipe-back on Detail/See All views, swipe-down bottom sheets, pull-to-refresh on Home, and long-press context menus on posters and individual episodes.
+* **Discover & Library:** Dynamic add-on catalog support with grouped catalog/genre filters, Stremio Library & Continue Watching sync, watched-episode checkmarks, and season/episode watched toggles.
+* **Custom player & subtitles:** Frame-accurate `requestAnimationFrame` subtitle rendering, overlapping cue support, `0.2s` / `0.5s` Earlier/Later timing offset, responsive `vmin` iPad scaling, double-tap ±10s seek, zoom-to-fill, forced-landscape mode, and Picture-in-Picture support.
+* **Privacy & setup tools:** **Debrid Safe Mode** (direct device-IP media requests), optional BYO CORS proxy, optional TMDb key for US content ratings, and shareable `#setup=` configuration links.
+
+---
+
+## Project Structure
+
+Vanta has **no build step, no bundler, and no `node_modules`**. It deploys directly as static files:
+
+```text
+.
+├── index.html        # App markup
+├── styles.css        # Responsive iOS/iPadOS styling
+├── app.js            # Core UI, Stremio sync, OPFS downloader & Watch Party
+├── mkv-engine.js     # Standalone MKV -> fMP4 streaming engine (Mediabunny + libav-wasm)
+├── sw.js             # Service Worker (offline shell caching & one-tap updates)
+├── manifest.json     # PWA manifest
+├── icon.png          # Default Home Screen icon (+ optional classic/neon variants)
+└── libav/            # Self-hosted libav-wasm fallback assets
+    ├── index.js
+    ├── worker.js
+    ├── libav.wasm
+    └── libav-jspi.wasm
