@@ -2374,10 +2374,6 @@ function createPosterCard(item, isContinueWatching, showWatchedBadge = true) {
   const pct = (item.state?.duration > 0 && item.state?.timeOffset > 0)
     ? Math.min(100, Math.round((item.state.timeOffset / item.state.duration) * 100))
     : 0;
-  // Before
-const watched = showWatchedBadge && isItemWatched(item);
-
-// After
 const watched = !isContinueWatching && showWatchedBadge && isItemWatched(item);
   card.innerHTML = `
     <img src="${escHtml(item.poster || '')}" alt="${escHtml(item.name || '')}" loading="lazy" decoding="async" onload="this.classList.add('is-loaded')" onerror="this.closest('.lib-card-wrap')?.remove(); this.closest('.poster-card')?.remove();" />
