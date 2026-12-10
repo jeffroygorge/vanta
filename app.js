@@ -5453,13 +5453,22 @@ function parseStreamSignature(stream) {
   return { addon: (stream._addon || "").toLowerCase(), res, codec, grp, container: stream._container || "" };
 }
 
+function normStreamReleaseTitle(stream) {
+  const raw = String(stream?.title || stream?.description || stream?.name || "").split(/\r?\n/)[0] || "";
+  return raw.toLowerCase().replace(/[^a-z0-9]+/g, " ").trim().slice(0, 140);
+}
+
 function saveCachedStream(videoId, stream) {
   if (!videoId || !stream?.url) return;
   try {
     localStorage.setItem(`vanta_stream_${videoId}`, JSON.stringify({
       url: stream.url, name: stream.name || "", title: stream.title || "",
+      description: stream.description || "",
+      normTitle: normStreamReleaseTitle(stream),
       _addon: stream._addon || "", _filename: stream._filename || "",
-      _resText: stream._resText || "HD", _sizeText: stream._sizeText || "",
+      _resText: stream._resText || "HD",
+      _sizeBytes: Number(stream._sizeBytes || stream.behaviorHints?.videoSize || 0),
+      _sizeText: stream._sizeText || "",
       _container: stream._container || "STREAM", _isConfirmedMkv: Boolean(stream._isConfirmedMkv),
       _isCached: Boolean(stream._isCached), savedAt: Date.now()
     }));
@@ -5473,6 +5482,42 @@ function getCachedStream(videoId) {
     const parsed = JSON.parse(raw);
     return parsed?.url ? parsed : null;
   } catch (e) { return null; }
+}
+
+function findCachedStreamMatchIndex(streams, cached) {
+  if (!Array.isArray(streams) || !streams.length || !cached) return -1;
+  // 1. Exact URL match
+  let idx = streams.findIndex(s => s.url === cached.url);
+  if (idx >= 0) return idx;
+  // 2. Exact filename match (case-insensitive)
+  if (cached._filename) {
+    const fn = String(cached._filename).trim().toLowerCase();
+    idx = streams.findIndex(s => s._filename && String(s._filename).trim().toLowerCase() === fn);
+    if (idx >= 0) return idx;
+  }
+  const cAddon = String(cached._addon || "").trim().toLowerCase();
+  const cBytes = Number(cached._sizeBytes || 0);
+  // 3. Exact byte-size match (prefer same add-on first)
+  if (cBytes > 0) {
+    if (cAddon) {
+      idx = streams.findIndex(s => Number(s._sizeBytes || 0) === cBytes && String(s._addon || "").trim().toLowerCase() === cAddon);
+      if (idx >= 0) return idx;
+    }
+    idx = streams.findIndex(s => Number(s._sizeBytes || 0) === cBytes);
+    if (idx >= 0) return idx;
+  }
+  // 4. Strict fallback: same add-on + same formatted size + same normalized release title
+  const cSize = String(cached._sizeText || "").trim().toUpperCase();
+  const cNorm = String(cached.normTitle || normStreamReleaseTitle(cached) || "");
+  if (cAddon && cSize && cNorm.length >= 6) {
+    idx = streams.findIndex(s =>
+      String(s._addon || "").trim().toLowerCase() === cAddon &&
+      String(s._sizeText || "").trim().toUpperCase() === cSize &&
+      normStreamReleaseTitle(s) === cNorm
+    );
+    if (idx >= 0) return idx;
+  }
+  return -1;
 }
 
 function saveSeriesSignature(seriesId, stream) {
@@ -5726,7 +5771,7 @@ function getEffectiveStreamAddons(isLive = false, preferredSource = null) {
   return [...custom, ...streamAddons.filter(a => !seen.has(a.baseUrl))];
 }
 
-async function fetchAndProcessStreams(type, videoId, isLive = false, preferredSig = null, parentSignal = null, onLateMerge = null, preferredSource = null) {
+async function fetchAndProcessStreams(type, videoId, isLive = false, preferredSig = null, parentSignal = null, onLateMerge = null, preferredSource = null, cachedAddonName = "") {
   const pool = getEffectiveStreamAddons(isLive, preferredSource);
   const eligible = pool.filter(addon => {
     if (!isLive) {
@@ -5738,14 +5783,26 @@ async function fetchAndProcessStreams(type, videoId, isLive = false, preferredSi
 
   if (!eligible.length) return [];
 
+  const CACHED_ADDON_WAIT_CAP_MS = 3500;
+  const targetCachedAddon = String(cachedAddonName || "").trim().toLowerCase();
+  const waitingForCachedAddon = Boolean(
+    !isLive &&
+    targetCachedAddon &&
+    eligible.some(a => String(a.name || "").trim().toLowerCase() === targetCachedAddon)
+  );
+  let cachedAddonDone = !waitingForCachedAddon;
+  let cachedWaitTimedOut = false;
+
   const collected = [];
   let completedCount = 0;
   let resolvedEarly = false;
   let earlyTimer = null;
+  let cachedCapTimer = null;
 
   return new Promise(resolve => {
     const finishEarlyIfReady = () => {
       if (resolvedEarly) return;
+      if (!cachedAddonDone && !cachedWaitTimedOut) return;
       const processed = processRawStreams(collected, isLive, preferredSig, type);
       const prefLang = getPreferredAudioLang();
       const needsNonEngMatch = !isLive && prefLang !== "any" && prefLang !== "eng";
@@ -5757,15 +5814,24 @@ async function fetchAndProcessStreams(type, videoId, isLive = false, preferredSi
       if (hasStrongMatch) {
         resolvedEarly = true;
         clearTimeout(earlyTimer);
+        clearTimeout(cachedCapTimer);
         resolve(processed);
       }
     };
+
+    if (waitingForCachedAddon && onLateMerge) {
+      cachedCapTimer = setTimeout(() => {
+        cachedWaitTimedOut = true;
+        if (!resolvedEarly && collected.length > 0) finishEarlyIfReady();
+      }, CACHED_ADDON_WAIT_CAP_MS);
+    }
 
     const requests = eligible.map(addon => {
       const ctrl = new AbortController();
       const timer = setTimeout(() => ctrl.abort(), ADDON_SCRAPE_TIMEOUT_MS);
       const onParentAbort = () => ctrl.abort();
       if (parentSignal) parentSignal.addEventListener("abort", onParentAbort, { once: true });
+      const isCachedAddon = waitingForCachedAddon && String(addon.name || "").trim().toLowerCase() === targetCachedAddon;
       return proxiedFetch(`${addon.baseUrl}/stream/${type}/${videoId}.json`, { signal: ctrl.signal })
         .then(r => r.json())
         .then(d => {
@@ -5777,16 +5843,26 @@ async function fetchAndProcessStreams(type, videoId, isLive = false, preferredSi
           clearTimeout(timer);
           if (parentSignal) parentSignal.removeEventListener("abort", onParentAbort);
           completedCount++;
+          if (isCachedAddon) {
+            cachedAddonDone = true;
+            clearTimeout(cachedCapTimer);
+          }
           if (resolvedEarly && onLateMerge && !parentSignal?.aborted) {
             onLateMerge(processRawStreams(collected, isLive, preferredSig, type));
-          } else if (!resolvedEarly && onLateMerge && !earlyTimer && collected.length > 0) {
-            earlyTimer = setTimeout(finishEarlyIfReady, EARLY_START_WINDOW_MS);
+          } else if (!resolvedEarly && onLateMerge && collected.length > 0) {
+            if (isCachedAddon && earlyTimer) {
+              // Cached add-on just arrived after another add-on already started the early window -> evaluate now
+              finishEarlyIfReady();
+            } else if (!earlyTimer) {
+              earlyTimer = setTimeout(finishEarlyIfReady, EARLY_START_WINDOW_MS);
+            }
           }
         });
     });
 
     Promise.all(requests).then(() => {
       clearTimeout(earlyTimer);
+      clearTimeout(cachedCapTimer);
       const finalList = processRawStreams(collected, isLive, preferredSig, type);
       if (!resolvedEarly) {
         resolvedEarly = true;
@@ -9080,7 +9156,8 @@ async function startPlayback(item, type, videoId, title, startAtSec, backdropUrl
     updateNextStreamButtonUI();
   };
 
-  const found = await fetchAndProcessStreams(type, videoId, isLive, preferredSig, streamFetchAbortController.signal, onLateMerge, preferredSource);
+  const cachedStream = !isLive ? getCachedStream(videoId) : null;
+  const found = await fetchAndProcessStreams(type, videoId, isLive, preferredSig, streamFetchAbortController.signal, onLateMerge, preferredSource, cachedStream?._addon || "");
   if (mySession !== playbackSessionId) return;
 
   allFoundStreams = found;
@@ -9094,10 +9171,9 @@ async function startPlayback(item, type, videoId, title, startAtSec, backdropUrl
     }
   }
 
-  // Stream persistence: only promote cached stream if it matches one of the fetched streams for this exact videoId
-  const cachedStream = !isLive ? getCachedStream(videoId) : null;
+  // Stream persistence: promote cached stream via exact URL, filename, byte size, or add-on + size + release title
   if (cachedStream) {
-    const matchIdx = allFoundStreams.findIndex(s => s.url === cachedStream.url || (cachedStream._filename && s._filename === cachedStream._filename));
+    const matchIdx = findCachedStreamMatchIndex(allFoundStreams, cachedStream);
     if (matchIdx > 0) {
       const [matched] = allFoundStreams.splice(matchIdx, 1);
       allFoundStreams.unshift(matched);
