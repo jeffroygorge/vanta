@@ -7,7 +7,7 @@ if (typeof Promise.withResolvers !== "function") {
   };
 }
 
-const APP_VERSION = "v0.4.14";
+const APP_VERSION = "v0.4.15";
 
 // --- Persistent Crash Log Ring Buffer (survives iOS Jetsam reloads) ---
 const CRASH_LOG_KEY = "vanta_crash_log";
@@ -425,7 +425,7 @@ const PER_PROFILE_PREF_KEYS = [
   "alder_res", "vanta_stream_size", "alder_lang", "vanta_autonext_sec",
   "vanta_skip_intro", "alder_extPlayer", "vanta_dl_location", "vanta_force_landscape",
   "vanta_sub_lang", "vanta_auto_subs", "alder_sub_size",
-  "alder_sub_color", "alder_sub_bg", "alder_sub_pos"
+  "alder_sub_color", "alder_sub_bg", "alder_sub_pos", "vanta_party_name"
 ];
 
 let authKey = localStorage.getItem("stremio_authKey") || "";
@@ -2910,15 +2910,11 @@ function isItemContinueWatching(i) {
   if (!i || !i._id || i._id === VANTA_CLOUD_CONFIG_ID) return false;
   if (i.removed && !i.temp) return false;
   const st = i.state;
-  if (!st || st.flaggedWatched) return false;
+  if (!st) return false;
   const dur = Number(st.duration || 0);
   const off = Number(st.timeOffset || 0);
-  if (i.type === "series") {
-    if (off > 0 && dur > 0 && (off / dur) < 0.85) return true;
-    const hasHistory = Boolean(st.lastWatched || st.timeWatched > 0 || st.overallTimeWatched > 0);
-    return Boolean(hasHistory && (st.video_id || st.watched));
-  }
-  return off > 0 && dur > 0 && (off / dur) < 0.7;
+  if (off <= 0 || dur <= 0) return false;
+  return (off / dur) < (i.type === "series" ? 0.85 : 0.7);
 }
 
 function renderContinueWatchingFromLibrary() {
@@ -3839,7 +3835,7 @@ function openContinueWatchingMenu(item, cardEl, isContinueWatching = false) {
         ...base.state,
         flaggedWatched: watched ? 0 : 1,
         timesWatched: watched ? 0 : Math.max(1, base.state.timesWatched || 0),
-        timeOffset: watched ? 0 : (base.state.timeOffset || 0)
+        timeOffset: 0
       }
     };
     libraryMap[id] = updated;
@@ -4008,7 +4004,7 @@ function openLibraryItemMenu(item) {
         ...(item.state || {}),
         flaggedWatched: watched ? 0 : 1,
         timesWatched: watched ? 0 : Math.max(1, item.state?.timesWatched || 0),
-        timeOffset: watched ? 0 : (item.state?.timeOffset || 0)
+        timeOffset: 0
       }
     };
     libraryMap[item._id] = updated;
@@ -11566,6 +11562,7 @@ function startPeerDisconnectGrace(peerId) {
     name,
     isHost: wasHost,
     deviceId: meta?.deviceId || "",
+    friendSelfId: meta?.friendSelfId || "",
     readyFor: meta?.readyFor || "",
     joinedAt: meta?.joinedAt || meta?.ts || Date.now(),
     disconnectedAt: Date.now(),
@@ -11626,6 +11623,7 @@ function applyPeerProfile(peerId, profile, fromStateOnly = false) {
   const cleanName = String(profile.name || "").trim().slice(0, 24) || (profile.isHost ? "Host" : "Guest");
   const isHostFlag = Boolean(profile.isHost);
   const deviceId = String(profile.deviceId || "");
+  const friendSelfId = String(profile.friendSelfId || "");
   const readyFor = String(profile.readyFor || "");
   const ts = Number(profile.ts) || Date.now();
   const joinedAt = Number(profile.joinedAt) || 0;
@@ -11698,8 +11696,9 @@ function applyPeerProfile(peerId, profile, fromStateOnly = false) {
   const hasExplicitReady = Object.prototype.hasOwnProperty.call(profile, "readyFor");
   const nextReady = hasExplicitReady ? readyFor : (prev?.readyFor || "");
   const nextJoinedAt = joinedAt || prev?.joinedAt || ts;
-  const changed = !prev || prev.name !== cleanName || prev.isHost !== isHostFlag || prev.deviceId !== deviceId || prev.readyFor !== nextReady || replacedGhost || resumedFromGrace;
-  partyPeerNames.set(targetId, { name: cleanName, isHost: isHostFlag, deviceId: deviceId || prev?.deviceId || "", readyFor: nextReady, joinedAt: nextJoinedAt, hostEpoch: peerEpoch, ts });
+  const nextFriendSelfId = friendSelfId || prev?.friendSelfId || "";
+  const changed = !prev || prev.name !== cleanName || prev.isHost !== isHostFlag || prev.deviceId !== deviceId || prev.friendSelfId !== nextFriendSelfId || prev.readyFor !== nextReady || replacedGhost || resumedFromGrace;
+  partyPeerNames.set(targetId, { name: cleanName, isHost: isHostFlag, deviceId: deviceId || prev?.deviceId || "", friendSelfId: nextFriendSelfId, readyFor: nextReady, joinedAt: nextJoinedAt, hostEpoch: peerEpoch, ts });
   partyPeerCount = partyActivePeers.size;
   partyLastPeerSeenAt = Date.now();
 
@@ -11781,6 +11780,9 @@ function handleIncomingPartyPing(ping) {
     }
     if (removedAny) {
       partyPeerCount = partyActivePeers.size;
+      if (partyActivePeers.size === 0 && partyDisconnectedPeers.size === 0) {
+        partyLastPeerSeenAt = 0;
+      }
       if (departedWasHost && !partyIsHost) {
         electNextPartyHostIfHostLeft(pid);
       }
@@ -11816,6 +11818,7 @@ function publishPartySelfProfile(removeSelf = false) {
     partyPingState.set({
       peerId: partySelfId,
       deviceId: getPartyDeviceId(),
+      friendSelfId: getFriendSelfId(),
       name: getPartyDisplayName() || (partyIsHost ? "Host" : "Guest"),
       isHost: Boolean(partyIsHost),
       hostEpoch: partyHostEpoch || 0,
@@ -11836,6 +11839,7 @@ function broadcastPartyHello(targetPeerId = null) {
     isHost: Boolean(partyIsHost),
     hostEpoch: partyHostEpoch || 0,
     deviceId: getPartyDeviceId(),
+    friendSelfId: getFriendSelfId(),
     readyFor: partyReadyVideoId || "",
     joinedAt: partyJoinedAt || Date.now(),
     ts: Date.now()
@@ -11964,6 +11968,7 @@ function setPartyDisplayName(rawName) {
     if (clean) localStorage.setItem(PARTY_NAME_KEY, clean);
     else localStorage.removeItem(PARTY_NAME_KEY);
   } catch (e) {}
+  saveCurrentProfilePrefs();
   if (partyRoom) {
     broadcastPartyHello();
     try {
@@ -12349,6 +12354,7 @@ function broadcastPartyIdle() {
     updatedAt: Date.now(),
     senderName: getPartyDisplayName() || "Host",
     senderDeviceId: getPartyDeviceId(),
+    senderFriendSelfId: getFriendSelfId(),
     actionBy: "",
     actionType: "idle",
     seq: Math.max(Date.now(), (partyLastState?.seq || 0) + 1)
@@ -12393,6 +12399,7 @@ function broadcastPartyState(force = false, opts = {}) {
     updatedAt: Date.now(),
     senderName: getPartyDisplayName() || (partyIsHost ? "Host" : "Guest"),
     senderDeviceId: getPartyDeviceId(),
+    senderFriendSelfId: getFriendSelfId(),
     actionBy: opts.actionType ? (getPartyDisplayName() || (partyIsHost ? "Host" : "Guest")) : "",
     actionType: opts.actionType || "",
     seq: Math.max(Date.now(), (partyLastState?.seq || 0) + 1)
@@ -12492,6 +12499,7 @@ function applyRemotePartyState(state, manualForce = false) {
       name: state.senderName,
       isHost: isHostSender,
       deviceId: state.senderDeviceId || "",
+      friendSelfId: state.senderFriendSelfId || "",
       ts: state.updatedAt || Date.now()
     };
     if (isHostSender && typeof state.hostReadyFor === "string") {
@@ -12997,7 +13005,7 @@ function openWatchPartySheet() {
         label = "Host";
         hasHostEntry = true;
       }
-      const matchedFriend = findFriendByDeviceId(p?.deviceId);
+      const matchedFriend = findFriendByDeviceId(p?.deviceId, p?.friendSelfId);
       if (matchedFriend?.secret) inRoomFriendSecrets.add(matchedFriend.secret);
       rosterEntries.push({
         pid,
@@ -13013,7 +13021,7 @@ function openWatchPartySheet() {
       const showHostBit = Boolean(!hasHostEntry && d.isHost && d.name.toLowerCase() !== "host");
       if (showHostBit) hasHostEntry = true;
       const roleBit = showHostBit ? " · Host" : "";
-      rosterEntries.push({ pid: d.peerId, label: `${d.name}${roleBit} (Reconnecting…)`, canPromote: false, reconnecting: true, isFriend: Boolean(findFriendByDeviceId(d.deviceId)) });
+      rosterEntries.push({ pid: d.peerId, label: `${d.name}${roleBit} (Reconnecting…)`, canPromote: false, reconnecting: true, isFriend: Boolean(findFriendByDeviceId(d.deviceId, d.friendSelfId)) });
     }
     const rosterTitle = document.createElement("div");
     rosterTitle.style.cssText = "font-size:0.72rem; color:var(--muted); font-weight:600; margin-bottom:7px;";
@@ -13487,7 +13495,7 @@ function getSyncableFriendsByProfile() {
   const map = loadFriendsByProfileMap();
   const out = {};
   Object.entries(map).forEach(([scope, arr]) => {
-    if (!scope || scope === "local" || !Array.isArray(arr) || !arr.length) return;
+    if (!scope || scope === "local" || !Array.isArray(arr)) return;
     out[scope] = arr
       .filter(f => f && f.secret && f.name)
       .slice(0, 20)
@@ -13540,9 +13548,10 @@ function normalizeFriendEntry(f) {
 
 function loadWatchPartyFriends(scopeKey = getActiveFriendScopeKey()) {
   const scope = String(scopeKey || "local");
+  const mySelfId = loadFriendSelfIdsMap()[scope] || "";
   const map = loadFriendsByProfileMap();
   if (Array.isArray(map[scope])) {
-    return map[scope].filter(f => f && f.secret && f.name);
+    return map[scope].filter(f => f && f.secret && f.name && (!mySelfId || !f.friendId || f.friendId !== mySelfId));
   }
   // One-time migration from legacy flat PARTY_FRIENDS_KEY into master/local scope
   const canMigrateLegacy = scope === "local" || scope === "master" || (activeProfile?.id === scope && activeProfile.isMaster);
@@ -13622,10 +13631,17 @@ function applyCloudFriendsByProfile(cloudMap, replaceExisting = false) {
 
 function findFriendByDeviceId(deviceId, friendId = "") {
   if (!deviceId && !friendId) return null;
-  return loadWatchPartyFriends().find(f =>
-    (friendId && f.friendId && f.friendId === friendId) ||
-    (deviceId && f.deviceId && f.deviceId === deviceId)
-  ) || null;
+  const mySelfId = getFriendSelfId();
+  if (friendId && friendId === mySelfId) return null;
+  const list = loadWatchPartyFriends();
+  if (friendId) {
+    const exact = list.find(f => f.friendId && f.friendId === friendId);
+    if (exact) return exact;
+    if (deviceId) return list.find(f => !f.friendId && f.deviceId && f.deviceId === deviceId) || null;
+    return null;
+  }
+  return list.find(f => !f.friendId && f.deviceId && f.deviceId === deviceId) ||
+    list.find(f => f.deviceId && f.deviceId === deviceId) || null;
 }
 
 function findFriendBySecret(secret) {
@@ -13635,12 +13651,13 @@ function findFriendBySecret(secret) {
 
 function addOrUpdateFriendRecord({ deviceId = "", friendId = "", name = "Friend", secret }) {
   if (!secret) return null;
+  if (friendId && friendId === getFriendSelfId()) return null;
   const list = loadWatchPartyFriends();
   const cleanName = String(name || "Friend").trim().slice(0, 24) || "Friend";
   const idx = list.findIndex(f =>
     f.secret === secret ||
     (friendId && f.friendId && f.friendId === friendId) ||
-    (deviceId && f.deviceId && f.deviceId === deviceId)
+    (!friendId && deviceId && !f.friendId && f.deviceId === deviceId)
   );
   const rec = {
     deviceId: String(deviceId || ""),
@@ -13825,17 +13842,7 @@ async function syncFriendRooms() {
       };
 
       let sendHelloFn = null;
-      if (typeof room.makeState === "function") {
-        const helloState = room.makeState("fhello", null);
-        helloState.onChange(d => { if (d) handleHello(d, d.peerId || ""); });
-        const curH = helloState.get?.();
-        if (curH) handleHello(curH, curH.peerId || "");
-        sendHelloFn = payload => { try { helloState.set(payload); } catch (e) {} };
-
-        const dmState = room.makeState("dm", null);
-        dmState.onChange(d => { if (d) handleDm(d, d.senderId || ""); });
-        slot.sendDm = payload => { try { dmState.set(payload); } catch (e) {} };
-      } else if (typeof room.makeAction === "function") {
+      if (typeof room.makeAction === "function") {
         const [sendHello, onHello] = room.makeAction("fhello");
         sendHelloFn = (payload, targetPid) => {
           try { if (targetPid) sendHello(payload, targetPid); else sendHello(payload); } catch (e) {}
@@ -13847,6 +13854,16 @@ async function syncFriendRooms() {
           try { if (targets) sendDm(payload, targets); else sendDm(payload); } catch (e) {}
         };
         onDm(handleDm);
+      } else if (typeof room.makeState === "function") {
+        const helloState = room.makeState("fhello", null);
+        helloState.onChange(d => { if (d) handleHello(d, d.peerId || ""); });
+        const curH = helloState.get?.();
+        if (curH) handleHello(curH, curH.peerId || "");
+        sendHelloFn = payload => { try { helloState.set(payload); } catch (e) {} };
+
+        const dmState = room.makeState("dm", null);
+        dmState.onChange(d => { if (d) handleDm(d, d.senderId || ""); });
+        slot.sendDm = payload => { try { dmState.set(payload); } catch (e) {} };
       }
 
       slot.sendHello = sendHelloFn;
@@ -14114,7 +14131,7 @@ function openPartyParticipantSheet(targetPeerId, targetLabel, canPromote = false
   if (!partyRoom || !targetPeerId || !partyActivePeers.has(targetPeerId)) return;
   const peerInfo = partyPeerNames.get(targetPeerId);
   const cleanName = peerInfo?.name || targetLabel || "Guest";
-  const existingFriend = findFriendByDeviceId(peerInfo?.deviceId);
+  const existingFriend = findFriendByDeviceId(peerInfo?.deviceId, peerInfo?.friendSelfId);
 
   openSheet(existingFriend ? `★ ${cleanName}` : cleanName, "", { backLabel: "Back", onBack: openWatchPartySheet });
   const body = document.getElementById("sheetBody");
