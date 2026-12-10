@@ -1,4 +1,4 @@
-// mkv-engine.js (v0.4.10-r15 — Shared Header Cache, Parallel Audio Probe & TextDecoder Reuse)
+// mkv-engine.js (v0.4.14 — 4K Quota Backoff & iOS Background-Resume Decoder Recovery)
 
 const MEDIABUNNY_URLS = [
   new URL("./mediabunny/mediabunny.min.mjs", import.meta.url).href,
@@ -1221,6 +1221,9 @@ async function createMediabunnyMkvPlayer(videoEl, opts, byteSource, abortCtrl) {
   let lastFreezeRecoverAt = 0;
   let lastGapRecoverT = -1;
   let lastGapRecoverAt = 0;
+  let hiddenAtMs = 0;
+  let needsBgResumeCheck = false;
+  let bgResumeTimer = null;
 
   const resetFrameFreezeWatch = () => {
     lastFrameCheckVideoT = -1;
@@ -2109,6 +2112,64 @@ async function createMediabunnyMkvPlayer(videoEl, opts, byteSource, abortCtrl) {
     }
   };
 
+  const clearBgResumeTimer = () => {
+    if (bgResumeTimer) {
+      clearTimeout(bgResumeTimer);
+      bgResumeTimer = null;
+    }
+  };
+
+  const scheduleBgResumeCheck = (reason = "foreground") => {
+    clearBgResumeTimer();
+    if (stopped || seeking || recoveringPump || document.hidden || videoEl.paused) return;
+    const t0 = videoEl.currentTime || 0;
+    const f0 = typeof videoEl.getVideoPlaybackQuality === "function"
+      ? videoEl.getVideoPlaybackQuality()?.totalVideoFrames
+      : undefined;
+    bgResumeTimer = setTimeout(() => {
+      bgResumeTimer = null;
+      if (stopped || seeking || recoveringPump || document.hidden || videoEl.paused) return;
+      if (!isMsUsable()) return;
+      const ahead = bufferedAhead();
+      if (ahead < 1.0) return;
+      const t1 = videoEl.currentTime || 0;
+      const f1 = typeof videoEl.getVideoPlaybackQuality === "function"
+        ? videoEl.getVideoPlaybackQuality()?.totalVideoFrames
+        : undefined;
+      const timeStuck = Math.abs(t1 - t0) < 0.2;
+      const framesStuck = Number.isFinite(f0) && Number.isFinite(f1) && f0 > 0 && f1 <= f0;
+      if ((timeStuck || framesStuck) && (Date.now() - lastFreezeRecoverAt) > 6000) {
+        lastFreezeRecoverAt = Date.now();
+        needsBgResumeCheck = false;
+        console.warn(`[MKV:MB] iOS background-resume decoder freeze (${reason}, t=${t1.toFixed(1)}s, ahead=${ahead.toFixed(1)}s); remounting MediaSource...`);
+        recoverFromNetworkDrop();
+      } else {
+        needsBgResumeCheck = false;
+      }
+    }, 1300);
+  };
+
+  const onVisibilityChange = () => {
+    if (stopped) return;
+    if (document.hidden) {
+      hiddenAtMs = Date.now();
+      clearBgResumeTimer();
+      return;
+    }
+    if (hiddenAtMs > 0) {
+      hiddenAtMs = 0;
+      needsBgResumeCheck = true;
+      if (!videoEl.paused) {
+        scheduleBgResumeCheck("visibilitychange");
+      }
+    }
+  };
+
+  const onPlayResumeCheck = () => {
+    if (stopped || !needsBgResumeCheck) return;
+    scheduleBgResumeCheck("play-after-bg");
+  };
+
   const bridgeMicroGapIfStalled = (sourceTag = "waiting") => {
     if (stopped || seeking || recoveringPump || videoEl.paused || !isMsUsable()) return false;
     if (!videoEl.buffered.length) return false;
@@ -2193,7 +2254,10 @@ async function createMediabunnyMkvPlayer(videoEl, opts, byteSource, abortCtrl) {
     videoEl.removeEventListener("seeking", onSeeking);
     videoEl.removeEventListener("timeupdate", onTimeUpdate);
     videoEl.removeEventListener("waiting", onWaiting);
+    videoEl.removeEventListener("play", onPlayResumeCheck);
     window.removeEventListener("online", onOnline);
+    document.removeEventListener("visibilitychange", onVisibilityChange);
+    clearBgResumeTimer();
     if (seekDebounceTimer) { clearTimeout(seekDebounceTimer); seekDebounceTimer = null; }
     if (postSeekWatchTimer) { clearTimeout(postSeekWatchTimer); postSeekWatchTimer = null; }
     stagedFrag = null;
@@ -2404,7 +2468,9 @@ async function createMediabunnyMkvPlayer(videoEl, opts, byteSource, abortCtrl) {
     videoEl.addEventListener("seeking", onSeeking);
     videoEl.addEventListener("timeupdate", onTimeUpdate);
     videoEl.addEventListener("waiting", onWaiting);
+    videoEl.addEventListener("play", onPlayResumeCheck);
     window.addEventListener("online", onOnline);
+    document.addEventListener("visibilitychange", onVisibilityChange);
     pump();
 
     const getAudioTracks = () => audioTracks.map(({ track, ...rest }) => ({
@@ -2520,7 +2586,10 @@ async function createMediabunnyMkvPlayer(videoEl, opts, byteSource, abortCtrl) {
     videoEl.removeEventListener("seeking", onSeeking);
     videoEl.removeEventListener("timeupdate", onTimeUpdate);
     videoEl.removeEventListener("waiting", onWaiting);
+    videoEl.removeEventListener("play", onPlayResumeCheck);
     window.removeEventListener("online", onOnline);
+    document.removeEventListener("visibilitychange", onVisibilityChange);
+    clearBgResumeTimer();
     await closeRemuxSession();
     try { input?.dispose?.(); } catch {}
     input = null;

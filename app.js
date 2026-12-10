@@ -7,7 +7,7 @@ if (typeof Promise.withResolvers !== "function") {
   };
 }
 
-const APP_VERSION = "v0.4.13";
+const APP_VERSION = "v0.4.14";
 
 // --- Persistent Crash Log Ring Buffer (survives iOS Jetsam reloads) ---
 const CRASH_LOG_KEY = "vanta_crash_log";
@@ -1342,9 +1342,69 @@ function getDownloadLocation() {
   return localStorage.getItem("vanta_dl_location") || "vanta";
 }
 
+function injectV0414Styles() {
+  if (document.getElementById("vanta-v0414-styles")) return;
+  const st = document.createElement("style");
+  st.id = "vanta-v0414-styles";
+  st.textContent = `
+    /* Top safe-area clearance so Search, Settings & toasts sit below iOS status-bar blur */
+    body {
+      padding-top: calc(78px + env(safe-area-inset-top));
+    }
+    .top-bar-wrap {
+      padding: calc(16px + env(safe-area-inset-top)) 14px 12px;
+      background: linear-gradient(180deg, rgba(16, 16, 32, 0.92) 0%, rgba(16, 16, 32, 0.52) 72%, rgba(16, 16, 32, 0) 100%);
+    }
+    .dl-toast {
+      top: calc(74px + env(safe-area-inset-top));
+    }
+    /* Force Landscape rotated sheets, toasts & party banners when player is open in portrait */
+    body.vanta-player-force-land .sheet-backdrop {
+      position: fixed;
+      top: 50%;
+      left: 50%;
+      width: 100vh;
+      width: 100dvh;
+      height: 100vw;
+      transform: translate(-50%, -50%) rotate(90deg);
+      transform-origin: center center;
+    }
+    body.vanta-player-force-land .sheet-backdrop .sheet {
+      max-height: 82vw;
+      padding-bottom: calc(20px + env(safe-area-inset-left));
+    }
+    body.vanta-player-force-land .mini-toast {
+      top: 50%;
+      left: auto;
+      right: calc(18px + env(safe-area-inset-top));
+      transform: translateY(-50%) rotate(90deg);
+      transform-origin: right center;
+      max-width: 78dvh;
+    }
+    body.vanta-player-force-land #friendActionBanner {
+      top: 50% !important;
+      left: auto !important;
+      right: calc(18px + env(safe-area-inset-top)) !important;
+      margin: 0 !important;
+      width: min(440px, 78dvh);
+      transform: translateY(-50%) rotate(90deg);
+      transform-origin: right center;
+    }
+  `;
+  document.head.appendChild(st);
+}
+
+function syncForceLandscapeBodyClass() {
+  const playerOpen = Boolean(playerOverlay && !playerOverlay.classList.contains("hidden"));
+  const forceLand = Boolean(playerOverlay && playerOverlay.classList.contains("force-landscape"));
+  const isPortrait = window.innerHeight > window.innerWidth;
+  document.body.classList.toggle("vanta-player-force-land", playerOpen && forceLand && isPortrait);
+}
+
 function applyForceLandscapePref() {
   const on = (localStorage.getItem("vanta_force_landscape") || "off") === "on";
   if (playerOverlay) playerOverlay.classList.toggle("force-landscape", on);
+  syncForceLandscapeBodyClass();
   updateSubtitlePositionForVideoBox();
 }
 
@@ -1369,6 +1429,7 @@ function syncBodyScrollLock() {
     (!seeAllEl.classList.contains("hidden") && seeAllEl.classList.contains("is-open")) ||
     (!sheetEl.classList.contains("hidden") && sheetEl.classList.contains("is-open"));
   document.body.classList.toggle("overlay-open", anyOpen);
+  syncForceLandscapeBodyClass();
   setThemeColor(playerOpen ? "#000000" : "#0b0c16");
 }
 
@@ -1518,8 +1579,9 @@ async function init() {
     nav.style.bottom = "";
     void nav.offsetHeight;
   };
-  window.addEventListener("resize", () => { updateSubtitlePositionForVideoBox(); repinBottomNav(); });
-  window.addEventListener("orientationchange", () => setTimeout(() => { updateSubtitlePositionForVideoBox(); repinBottomNav(); }, 180));
+  injectV0414Styles();
+  window.addEventListener("resize", () => { syncForceLandscapeBodyClass(); updateSubtitlePositionForVideoBox(); repinBottomNav(); });
+  window.addEventListener("orientationchange", () => setTimeout(() => { syncForceLandscapeBodyClass(); updateSubtitlePositionForVideoBox(); repinBottomNav(); }, 180));
   if (window.visualViewport) {
     window.visualViewport.addEventListener("resize", repinBottomNav);
   }
@@ -2232,6 +2294,7 @@ function resetStateForProfileSwitch() {
   liveLoaded = false;
   liveItemsCache = [];
   libraryMap = {};
+  leaveWatchParty(true);
   leaveAllFriendRooms();
   const searchInEl = document.getElementById("globalSearch");
   if (searchInEl) searchInEl.value = "";
@@ -2843,10 +2906,25 @@ function saveLocalLibraryMap() {
   } catch (e) {}
 }
 
+function isItemContinueWatching(i) {
+  if (!i || !i._id || i._id === VANTA_CLOUD_CONFIG_ID) return false;
+  if (i.removed && !i.temp) return false;
+  const st = i.state;
+  if (!st || st.flaggedWatched) return false;
+  const dur = Number(st.duration || 0);
+  const off = Number(st.timeOffset || 0);
+  if (i.type === "series") {
+    if (off > 0 && dur > 0 && (off / dur) < 0.85) return true;
+    const hasHistory = Boolean(st.lastWatched || st.timeWatched > 0 || st.overallTimeWatched > 0);
+    return Boolean(hasHistory && (st.video_id || st.watched));
+  }
+  return off > 0 && dur > 0 && (off / dur) < 0.7;
+}
+
 function renderContinueWatchingFromLibrary() {
   const cw = Object.values(libraryMap)
-    .filter(i => (!i.removed || i.temp) && !i.state?.flaggedWatched && i.state?.timeOffset > 0 && i.state?.duration > 0 && (i.state.timeOffset / i.state.duration) < (i.type === "series" ? 0.85 : 0.7))
-    .sort((a, b) => new Date(b.state.lastWatched || 0) - new Date(a.state.lastWatched || 0));
+    .filter(isItemContinueWatching)
+    .sort((a, b) => new Date(b.state?.lastWatched || b._mtime || 0) - new Date(a.state?.lastWatched || a._mtime || 0));
   renderPosterRail("cwRail", "cwSection", cw, true);
 }
 
@@ -3018,8 +3096,8 @@ async function refreshLibraryAndCWOnly() {
     valid.forEach(i => { libraryMap[i._id] = i; });
 
     const cw = valid
-      .filter(i => (!i.removed || i.temp) && !i.state?.flaggedWatched && i.state?.timeOffset > 0 && i.state?.duration > 0 && (i.state.timeOffset / i.state.duration) < (i.type === "series" ? 0.85 : 0.7))
-      .sort((a, b) => new Date(b.state.lastWatched || 0) - new Date(a.state.lastWatched || 0));
+      .filter(isItemContinueWatching)
+      .sort((a, b) => new Date(b.state?.lastWatched || b._mtime || 0) - new Date(a.state?.lastWatched || a._mtime || 0));
 
     renderPosterRail("cwRail", "cwSection", cw, true);
     saveHomeCache({ cw });
@@ -3125,8 +3203,8 @@ async function syncAccount() {
     }
 
     const cw = valid
-      .filter(i => (!i.removed || i.temp) && !i.state?.flaggedWatched && i.state?.timeOffset > 0 && i.state?.duration > 0 && (i.state.timeOffset / i.state.duration) < (i.type === "series" ? 0.85 : 0.7))
-      .sort((a, b) => new Date(b.state.lastWatched || 0) - new Date(a.state.lastWatched || 0));
+      .filter(isItemContinueWatching)
+      .sort((a, b) => new Date(b.state?.lastWatched || b._mtime || 0) - new Date(a.state?.lastWatched || a._mtime || 0));
 
     renderPosterRail("cwRail", "cwSection", cw, true);
     saveHomeCache({ cw });
@@ -3787,7 +3865,8 @@ function openContinueWatchingMenu(item, cardEl, isContinueWatching = false) {
       const base = buildBaseRecord();
       const updated = {
         ...base,
-        state: { ...base.state, timeOffset: 0 }
+        temp: false,
+        state: { ...base.state, timeOffset: 0, video_id: "" }
       };
       libraryMap[id] = updated;
       if (cardEl) cardEl.remove();
@@ -5084,6 +5163,128 @@ async function decodeStremioWatchedBitfield(watchedStr, seriesId, videos) {
   return result;
 }
 
+function zlibStoreUncompressed(raw) {
+  const len = raw.length;
+  const blocks = Math.max(1, Math.ceil(len / 65535));
+  const out = new Uint8Array(2 + len + blocks * 5 + 4);
+  out[0] = 0x78;
+  out[1] = 0x01;
+  let pos = 2;
+  let offset = 0;
+  for (let b = 0; b < blocks; b++) {
+    const chunkLen = Math.min(65535, len - offset);
+    const isFinal = b === blocks - 1 ? 1 : 0;
+    out[pos++] = isFinal;
+    out[pos++] = chunkLen & 0xff;
+    out[pos++] = (chunkLen >> 8) & 0xff;
+    const nlen = (~chunkLen) & 0xffff;
+    out[pos++] = nlen & 0xff;
+    out[pos++] = (nlen >> 8) & 0xff;
+    if (chunkLen > 0) {
+      out.set(raw.subarray(offset, offset + chunkLen), pos);
+      pos += chunkLen;
+      offset += chunkLen;
+    }
+  }
+  let s1 = 1, s2 = 0;
+  for (let i = 0; i < len; i++) {
+    s1 = (s1 + raw[i]) % 65521;
+    s2 = (s2 + s1) % 65521;
+  }
+  const adler = ((s2 << 16) | s1) >>> 0;
+  out[pos++] = (adler >>> 24) & 0xff;
+  out[pos++] = (adler >>> 16) & 0xff;
+  out[pos++] = (adler >>> 8) & 0xff;
+  out[pos++] = adler & 0xff;
+  return out;
+}
+
+async function compressZlibBytes(raw) {
+  if (typeof CompressionStream === "function") {
+    try {
+      const cs = new CompressionStream("deflate");
+      const writer = cs.writable.getWriter();
+      writer.write(raw);
+      writer.close();
+      const buf = await new Response(cs.readable).arrayBuffer();
+      return new Uint8Array(buf);
+    } catch (e) {}
+  }
+  return zlibStoreUncompressed(raw);
+}
+
+async function encodeStremioWatchedBitfield(watchedSet, seriesId, videos) {
+  if (!seriesId || !Array.isArray(videos) || !videos.length) return "";
+  const ordered = videos.slice().sort((a, b) => {
+    const sa = a.season ?? 0, sb = b.season ?? 0;
+    if (sa !== sb) return sa - sb;
+    const ea = a.episode ?? 0, eb = b.episode ?? 0;
+    if (ea !== eb) return ea - eb;
+    return new Date(a.released || 0) - new Date(b.released || 0);
+  });
+  const orderedIds = ordered.map(v => v.id || `${seriesId}:${v.season}:${v.episode}`);
+  const len = orderedIds.length;
+  if (!len) return "";
+  const raw = new Uint8Array(Math.ceil(len / 8));
+  let anyWatched = false;
+  for (let i = 0; i < len; i++) {
+    if (watchedSet.has(orderedIds[i])) {
+      raw[i >> 3] |= (1 << (i & 7));
+      anyWatched = true;
+    }
+  }
+  if (!anyWatched) return "";
+  const comp = await compressZlibBytes(raw);
+  let bin = "";
+  for (let i = 0; i < comp.length; i++) bin += String.fromCharCode(comp[i]);
+  const b64 = btoa(bin);
+  const anchorId = orderedIds[len - 1];
+  return `${anchorId}:${len}:${b64}`;
+}
+
+async function syncSeriesWatchedBitfieldToStremio(seriesId, videos, watchedSet, metaObj = null) {
+  if (!seriesId || !Array.isArray(videos) || !videos.length) return;
+  const existing = libraryMap[seriesId];
+  const watchedStr = await encodeStremioWatchedBitfield(watchedSet, seriesId, videos);
+  const nowIso = new Date().toISOString();
+  const inLib = isInLibrary(existing);
+  const srcMeta = metaObj || currentDetailMeta || existing || { _id: seriesId, name: "", type: "series" };
+  const updatedItem = {
+    _id: seriesId,
+    name: srcMeta.name || existing?.name || "",
+    type: "series",
+    poster: srcMeta.poster || existing?.poster || "",
+    posterShape: "poster",
+    background: srcMeta.background || existing?.background || "",
+    removed: !inLib,
+    temp: !inLib,
+    _ctime: existing?._ctime || nowIso,
+    _mtime: nowIso,
+    state: {
+      lastWatched: existing?.state?.lastWatched || nowIso,
+      timeWatched: 0,
+      timeOffset: 0,
+      overallTimeWatched: 0,
+      timesWatched: 0,
+      flaggedWatched: 0,
+      duration: 0,
+      video_id: "",
+      noNotif: false,
+      ...(existing?.state || {}),
+      watched: watchedStr
+    }
+  };
+  libraryMap[seriesId] = updatedItem;
+  if (!authKey) {
+    saveLocalLibraryMap();
+    return;
+  }
+  if (!navigator.onLine) return;
+  try {
+    await stremioPost("datastorePut", { authKey, collection: "libraryItem", changes: [updatedItem] });
+  } catch (e) {}
+}
+
 function buildSeriesSeasons(videos) {
   currentVideosBySeason = {};
   videos.forEach(v => {
@@ -5173,6 +5374,9 @@ function toggleSeasonWatched(seasonNum) {
   const seasonLabel = seasonNum === 0 ? "Specials" : `Season ${seasonNum}`;
   showToast(allWatched ? `Marked ${seasonLabel} unwatched` : `Marked ${seasonLabel} watched`);
   renderEpisodes(seasonNum);
+  if (Array.isArray(currentDetailMeta?.videos) && currentDetailMeta.videos.length) {
+    syncSeriesWatchedBitfieldToStremio(seriesId, currentDetailMeta.videos, currentWatchedEpisodeIds, currentDetailMeta);
+  }
 }
 
 function renderEpisodes(seasonNum) {
@@ -5324,6 +5528,9 @@ function openEpisodeContextMenu(ep, videoId, displayTitle, seasonNum, rowEl) {
     } catch (e) {}
     showToast(isWatched ? `Marked S${ep.season}E${ep.episode} unwatched` : `Marked S${ep.season}E${ep.episode} watched`);
     renderEpisodes(seasonNum);
+    if (Array.isArray(currentDetailMeta?.videos) && currentDetailMeta.videos.length) {
+      syncSeriesWatchedBitfieldToStremio(seriesId, currentDetailMeta.videos, currentWatchedEpisodeIds, currentDetailMeta);
+    }
   });
 
   addAction("Download Episode", () => {
@@ -6086,11 +6293,29 @@ function rankStreams(streams, isLive = false, preferredSig = null, mediaType = "
 }
 
 // --- Bottom Sheet Helpers ---
-function openSheet(title, html) {
+let sheetBackAction = null;
+function openSheet(title, html, opts = {}) {
   document.getElementById("sheetTitle").textContent = title;
   document.getElementById("sheetBody").innerHTML = html;
   const backdrop = document.getElementById("bottomSheet");
   const sheet = backdrop.querySelector(".sheet");
+  const hdrBtn = backdrop.querySelector(".sheet-header button");
+  sheetBackAction = typeof opts?.onBack === "function" ? opts.onBack : null;
+  if (hdrBtn) {
+    if (hdrBtn.hasAttribute("onclick")) hdrBtn.removeAttribute("onclick");
+    if (sheetBackAction) {
+      hdrBtn.textContent = opts.backLabel || "Back";
+      hdrBtn.onclick = e => {
+        e.stopPropagation();
+        const fn = sheetBackAction;
+        sheetBackAction = null;
+        if (fn) fn();
+      };
+    } else {
+      hdrBtn.textContent = "Close";
+      hdrBtn.onclick = e => { e.stopPropagation(); closeSheet(); };
+    }
+  }
   clearTimeout(backdrop._closeTimer);
   if (sheet) {
     sheet.classList.remove("is-dragging");
@@ -6128,6 +6353,7 @@ async function destroyDownloadPreview() {
 }
 
 function closeSheet() {
+  sheetBackAction = null;
   activeFriendChatSecret = "";
   destroyDownloadPreview();
   const backdrop = document.getElementById("bottomSheet");
@@ -6230,8 +6456,11 @@ function initNativeGestures() {
 
     sheet.addEventListener("touchmove", e => {
       if (!tracking || e.touches.length !== 1) return;
-      const dy = e.touches[0].clientY - startY;
-      const dx = e.touches[0].clientX - startX;
+      const rawDy = e.touches[0].clientY - startY;
+      const rawDx = e.touches[0].clientX - startX;
+      const isForceLand = document.body.classList.contains("vanta-player-force-land");
+      const dy = isForceLand ? -rawDx : rawDy;
+      const dx = isForceLand ? rawDy : rawDx;
       if (!dragging) {
         if (dy < -8 || (Math.abs(dx) > 12 && Math.abs(dx) > Math.abs(dy))) { tracking = false; return; }
         if (dy > 8 && sheet.scrollTop <= 0) {
@@ -8964,10 +9193,34 @@ function updatePlayPauseIcon() {
 }
 
 // --- Playback Flow ---
-function resumeFromContinueWatching(item) {
+async function resumeFromContinueWatching(item) {
   const rawOffset = item.state?.timeOffset ? Math.floor(item.state.timeOffset / 1000) : 0;
-  const offset = rawOffset <= 5 ? 0 : rawOffset;
-  const videoId = (item.type === "series" && item.state?.video_id) ? item.state.video_id : item._id;
+  const rawDur = item.state?.duration ? Math.floor(item.state.duration / 1000) : 0;
+  let offset = rawOffset <= 5 ? 0 : rawOffset;
+  let videoId = (item.type === "series" && item.state?.video_id) ? item.state.video_id : item._id;
+
+  const finishedLastEp = Boolean(
+    item.type === "series" &&
+    videoId &&
+    videoId.includes(":") &&
+    ((rawDur > 0 && (rawOffset / rawDur) >= 0.85) || rawOffset === 0)
+  );
+  if (finishedLastEp && navigator.onLine) {
+    try {
+      const seriesId = item._id || item.id || videoId.split(":")[0];
+      const meta = await fetchMetaFromAddons("series", seriesId);
+      const vids = (meta?.videos || [])
+        .filter(v => (v.season ?? 0) > 0)
+        .sort((a, b) => (a.season - b.season) || ((a.episode || 0) - (b.episode || 0)));
+      const curIdx = vids.findIndex(v => (v.id || `${seriesId}:${v.season}:${v.episode}`) === videoId);
+      if (curIdx !== -1 && (rawDur > 0 && (rawOffset / rawDur) >= 0.85) && curIdx + 1 < vids.length) {
+        const nextEp = vids[curIdx + 1];
+        videoId = nextEp.id || `${seriesId}:${nextEp.season}:${nextEp.episode}`;
+        offset = 0;
+      }
+    } catch (e) {}
+  }
+
   let label = item.name;
   if (item.type === "series" && videoId.includes(":")) {
     const [, , e] = videoId.split(":");
@@ -9148,11 +9401,12 @@ async function startPlayback(item, type, videoId, title, startAtSec, backdropUrl
     const freshQueue = isLive
       ? updatedList
       : updatedList.filter(s => !s._isUncached && (!s._isConfirmedMkv || isMkvWasmSupported()));
-    // Append any newly arrived candidates not already in autoPlayStreams
-    const existingUrls = new Set(autoPlayStreams.map(s => s.url));
-    freshQueue.forEach(s => {
-      if (!existingUrls.has(s.url)) autoPlayStreams.push(s);
-    });
+    // Keep already-tried / current streams at [0..streamIdx], and re-rank remaining unplayed candidates to match allFoundStreams
+    const keepEnd = Math.min(autoPlayStreams.length, Math.max(0, streamIdx + 1));
+    const head = autoPlayStreams.slice(0, keepEnd);
+    const seenHead = new Set(head.map(s => s.url));
+    const tail = freshQueue.filter(s => !seenHead.has(s.url));
+    autoPlayStreams = [...head, ...tail];
     updateNextStreamButtonUI();
   };
 
@@ -9236,6 +9490,10 @@ async function playSpecificStream(stream, statusMsg, allowAutoFailover, streamOp
   const myAttempt = ++streamAttemptId;
   playbackStarted = false;
   currentStreamIgnoreLang = Boolean(streamOpts.ignoreLangPref);
+  if (partyRoom && partyIsHost && !playContext?.isLive && !partyApplyingRemote && !partyStagedStart && (playerOverlay.classList.contains("is-playing") || pendingResumeSeconds > 0)) {
+    const switchT = Number.isFinite(video.currentTime) && video.currentTime > 1 ? video.currentTime : (resumeSeconds || pendingResumeSeconds || 0);
+    broadcastPartyState(true, { loading: false, pausedOverride: true, timeOverride: switchT, actionType: "paused" });
+  }
   if (partyRoom && !partyIsHost && partyLastState?.loading) {
     partyReadyVideoId = "";
     publishPartySelfProfile(false);
@@ -9331,6 +9589,22 @@ async function playSpecificStream(stream, statusMsg, allowAutoFailover, streamOp
       }
       if (mkvLoadAbortController === loadCtrl) mkvLoadAbortController = null;
       clearWatchdogs();
+      const mkvDur = Number(player?.info?.duration || 0);
+      const isShortSampleMkv = Boolean(
+        allowAutoFailover &&
+        !playContext?.isLive &&
+        mkvDur > 0 &&
+        (mkvDur < MIN_VALID_DURATION_SEC || (mkvStartAt > 300 && mkvDur < Math.min(600, mkvStartAt * 0.5)))
+      );
+      if (isShortSampleMkv) {
+        console.warn(`[Vanta] Skipping short MKV sample/trailer clip (dur=${Math.round(mkvDur)}s vs resume=${Math.round(mkvStartAt)}s)`);
+        try { await player.destroy(); } catch (e) {}
+        if (myAttempt === streamAttemptId && mySession === playbackSessionId) {
+          loaderStatus.textContent = "Loading...";
+          tryNextStream();
+        }
+        return;
+      }
       if (mkvStartAt > 2) {
         pendingResumeSeconds = mkvStartAt;
         resumeSeconds = 0;
@@ -10742,7 +11016,9 @@ video.addEventListener("loadedmetadata", () => {
     }
   }
   if (activeMkvPlayer || manualStreamMode || playContext?.isOffline || playContext?.isLive) return;
-  if (Number.isFinite(video.duration) && video.duration > 0 && video.duration < MIN_VALID_DURATION_SEC) {
+  const expectedMinDur = Math.max(MIN_VALID_DURATION_SEC, (resumeSeconds > 300 ? Math.min(600, resumeSeconds * 0.5) : 0));
+  if (Number.isFinite(video.duration) && video.duration > 0 && video.duration < expectedMinDur) {
+    console.warn(`[Vanta] Skipping short native sample/trailer clip (dur=${Math.round(video.duration)}s vs expected>=${Math.round(expectedMinDur)}s)`);
     clearWatchdogs();
     video.pause();
     loaderStatus.textContent = "Loading...";
@@ -10982,17 +11258,45 @@ async function syncProgressToStremio(force) {
   const durationMs = Math.floor(video.duration * 1000);
   let saveVideoId = playContext.videoId;
   let saveOffsetMs = rawOffsetMs;
-  const isFinishedEp = playContext.type === "series" && durationMs > 0 && ((rawOffsetMs / durationMs) >= 0.85 || video.ended);
+  const pctWatched = durationMs > 0 ? (rawOffsetMs / durationMs) : 0;
+  const isFinishedMovie = playContext.type === "movie" && (pctWatched >= 0.7 || video.ended);
+  const isFinishedEp = playContext.type === "series" && durationMs > 0 && (pctWatched >= 0.85 || video.ended);
+  let nextWatchedStr = existing?.state?.watched || "";
+
+  if (isFinishedMovie && (pctWatched >= 0.9 || video.ended)) {
+    saveOffsetMs = 0;
+  }
+
   if (isFinishedEp) {
     markEpisodeWatchedLocally(id, playContext.videoId);
     if (nextEpisodeObj) {
       saveVideoId = nextEpisodeObj.id || `${id}:${nextEpisodeObj.season}:${nextEpisodeObj.episode}`;
       saveOffsetMs = 1000; // Keep series in Continue Watching queued at the start of the next episode
+    } else {
+      saveOffsetMs = 0;
+    }
+    const vidsForBitfield = activeSeriesVideos.length
+      ? activeSeriesVideos
+      : (currentDetailMeta && currentDetailMeta._id === id && Array.isArray(currentDetailMeta.videos) ? currentDetailMeta.videos : []);
+    if (vidsForBitfield.length) {
+      try {
+        const merged = new Set(getLocalWatchedEpisodes(id));
+        if (existing?.state?.watched) {
+          const prevDecoded = await decodeStremioWatchedBitfield(existing.state.watched, id, vidsForBitfield);
+          prevDecoded.forEach(epId => merged.add(epId));
+        }
+        merged.add(playContext.videoId);
+        const encoded = await encodeStremioWatchedBitfield(merged, id, vidsForBitfield);
+        if (encoded) nextWatchedStr = encoded;
+      } catch (e) {}
     }
   }
 
   const inLib = isInLibrary(existing);
   const isInProgressCw = saveOffsetMs > 0 && durationMs > 0 && (saveOffsetMs / durationMs) < (playContext.type === "series" ? 0.85 : 0.7);
+  const movieWatchedPatch = isFinishedMovie
+    ? { flaggedWatched: 1, timesWatched: Math.max(1, Number(existing?.state?.timesWatched || 0)) }
+    : (isInProgressCw ? { flaggedWatched: 0 } : {});
   const updatedItem = {
     _id: id, name: playContext.item.name, type: playContext.type,
     poster: playContext.item.poster || "", posterShape: "poster", background: playContext.item.background || "",
@@ -11001,7 +11305,8 @@ async function syncProgressToStremio(force) {
     _ctime: existing?._ctime || nowIso, _mtime: nowIso,
     state: {
       ...(existing?.state || {}),
-      ...(isInProgressCw ? { flaggedWatched: 0 } : {}),
+      ...movieWatchedPatch,
+      ...(nextWatchedStr ? { watched: nextWatchedStr } : {}),
       lastWatched: nowIso, timeOffset: saveOffsetMs, duration: durationMs,
       timeWatched: Math.max(existing?.state?.timeWatched || 0, rawOffsetMs),
       overallTimeWatched: Math.max(existing?.state?.overallTimeWatched || 0, rawOffsetMs),
@@ -11145,6 +11450,17 @@ let partyDurationWarnedKey = "";
 let partyLastAutoReconnectAt = 0;
 let partyReconnectingRoom = false;
 let partyLastPeerSeenAt = 0;
+let partyLeaving = false;
+let partySeekBroadcastTimer = null;
+let partyDeferredSeekState = null;
+const partyPendingFriendReqs = new Map();
+
+function extractTrysteroPeerId(p) {
+  if (!p) return "";
+  if (typeof p === "string") return p;
+  if (typeof p === "object") return String(p.userId || p.peerId || p.id || "");
+  return String(p);
+}
 
 function getPartyDisplayName() {
   try {
@@ -11304,7 +11620,8 @@ function prunePartyPeer(stalePeerId) {
 }
 
 function applyPeerProfile(peerId, profile, fromStateOnly = false) {
-  if (!partyRoom || !peerId || peerId === partySelfId) return;
+  peerId = extractTrysteroPeerId(peerId);
+  if (partyLeaving || !partyRoom || !peerId || peerId === partySelfId) return;
   if (!profile || typeof profile !== "object") return;
   const cleanName = String(profile.name || "").trim().slice(0, 24) || (profile.isHost ? "Host" : "Guest");
   const isHostFlag = Boolean(profile.isHost);
@@ -11439,7 +11756,7 @@ function applyPeerProfile(peerId, profile, fromStateOnly = false) {
 }
 
 function handleIncomingPartyPing(ping) {
-  if (!partyRoom || !ping || typeof ping !== "object") return;
+  if (partyLeaving || !partyRoom || !ping || typeof ping !== "object") return;
   const pid = String(ping.peerId || "");
   const devId = String(ping.deviceId || "");
   if (!pid || pid === partySelfId || (devId && devId === getPartyDeviceId())) return;
@@ -11771,7 +12088,7 @@ function electNextPartyHostIfHostLeft(departedPeerId = "") {
 
 function openConfirmMakeHostSheet(targetPeerId, targetLabel) {
   if (!partyRoom || !partyIsHost || !targetPeerId || !partyActivePeers.has(targetPeerId)) return;
-  openSheet("Transfer Host", "");
+  openSheet("Transfer Host", "", { backLabel: "Back", onBack: openWatchPartySheet });
   const body = document.getElementById("sheetBody");
   body.innerHTML = `<p style="color:var(--muted); font-size:0.86rem; line-height:1.45; margin:0 0 14px;">Make <strong>${escHtml(targetLabel)}</strong> the Watch Party host? You will become a guest.</p>`;
   const confirmBtn = document.createElement("button");
@@ -11951,6 +12268,7 @@ function tapToSyncParty() {
 }
 
 function refreshWatchPartySheetIfOpen() {
+  if (partyLeaving) return;
   if (document.getElementById("bottomSheet").classList.contains("hidden")) return;
   if (document.getElementById("sheetTitle")?.textContent !== "Watch Party") return;
   const activeEl = document.activeElement;
@@ -12115,7 +12433,7 @@ function jumpToPartyTitle(state) {
 }
 
 function applyRemotePartyState(state, manualForce = false) {
-  if (!state || !partyRoom) return;
+  if (partyLeaving || !state || !partyRoom) return;
   if (!manualForce && state.senderId && state.senderId === partySelfId) return;
 
   // Handle explicit host transfer before guest-control guards (match by peerId OR deviceId)
@@ -12269,6 +12587,11 @@ function applyRemotePartyState(state, manualForce = false) {
   const seekThreshold = isExplicitSeek ? PARTY_DRIFT_SEC : PARTY_HARD_SEEK_SEC;
   const willSeek = Boolean(Number.isFinite(video.duration) && drift > seekThreshold);
   if (willSeek) {
+    if (!manualForce && isMkvActivelySeeking()) {
+      partyDeferredSeekState = state;
+      return;
+    }
+    partyDeferredSeekState = null;
     resetPartyPlaybackRate();
     lockPartyRemoteApply(6000, true);
     video.currentTime = Math.min(video.duration, targetTime);
@@ -12434,8 +12757,9 @@ async function joinWatchParty(code, asHost = false, opts = {}) {
 
     appendPartyLog("ROOM", `Joined ${cleanCode} as ${partyIsHost ? "HOST" : "GUEST"} (self=${partySelfId} reconnect=${isReconnect} makeAction=${typeof partyRoom.makeAction === "function"})`);
 
-    partyRoom.onUserJoin(peerId => {
-      if (!peerId || peerId === partySelfId) return;
+    partyRoom.onUserJoin(rawPeer => {
+      const peerId = extractTrysteroPeerId(rawPeer);
+      if (partyLeaving || !peerId || peerId === partySelfId) return;
       partyIntentionallyLeftPeers.delete(peerId);
       const wasInGrace = clearDisconnectedPartyPeer(peerId);
       appendPartyLog("PEER", `onUserJoin peer=${peerId} wasInGrace=${wasInGrace}`);
@@ -12475,7 +12799,9 @@ async function joinWatchParty(code, asHost = false, opts = {}) {
       refreshWatchPartySheetIfOpen();
     });
 
-    partyRoom.onUserLeave(peerId => {
+    partyRoom.onUserLeave(rawPeer => {
+      const peerId = extractTrysteroPeerId(rawPeer);
+      if (partyLeaving || !peerId) return;
       appendPartyLog("PEER", `onUserLeave peer=${peerId} active=${partyActivePeers.has(peerId)}`);
       if (!partyActivePeers.has(peerId)) return;
       startPeerDisconnectGrace(peerId);
@@ -12513,6 +12839,11 @@ async function joinWatchParty(code, asHost = false, opts = {}) {
 }
 
 async function leaveWatchParty(silent = false) {
+  if (partyLeaving) return;
+  partyLeaving = true;
+  if (partySeekBroadcastTimer) { clearTimeout(partySeekBroadcastTimer); partySeekBroadcastTimer = null; }
+  partyDeferredSeekState = null;
+  try {
   const leavingCode = partyCode;
   if (partyRoom) appendPartyLog("ROOM", `Leaving ${leavingCode} (silent=${silent} host=${partyIsHost})`);
   stopPartyHostHeartbeat();
@@ -12565,6 +12896,9 @@ async function leaveWatchParty(silent = false) {
   partyDismissedVideoId = "";
   updatePartyHudBadge();
   if (!silent) showToast("Left Watch Party");
+  } finally {
+    partyLeaving = false;
+  }
 }
 
 function getPartyShareUrl() {
@@ -12627,6 +12961,7 @@ function openWatchPartySheet() {
   const body = document.getElementById("sheetBody");
   openSheet("Watch Party", "");
   body.innerHTML = "";
+  renderPendingFriendRequestsInSheet(body);
 
   if (partyRoom) {
     syncLivePartyPeerCount(true);
@@ -12969,12 +13304,27 @@ video.addEventListener("pause", () => {
   }
 });
 video.addEventListener("seeked", () => {
+  if (partyDeferredSeekState && partyRoom && !partyIsHost && !isMkvActivelySeeking()) {
+    const deferred = partyDeferredSeekState;
+    partyDeferredSeekState = null;
+    setTimeout(() => {
+      if (partyRoom && !partyIsHost && !isMkvActivelySeeking()) {
+        applyRemotePartyState({ ...deferred, _receivedAt: Date.now() }, false);
+      }
+    }, 120);
+  }
   if (partyRoom && !partyApplyingRemote && Date.now() > partySuppressBroadcastUntil && (partyIsHost || partyAllowGuestControls)) {
     if (playerOverlay.classList.contains("is-playing") && !isMkvActivelySeeking()) {
-      broadcastPartyState(true, {
-        pausedOverride: Boolean(video.paused),
-        actionType: "seeked"
-      });
+      if (partySeekBroadcastTimer) clearTimeout(partySeekBroadcastTimer);
+      partySeekBroadcastTimer = setTimeout(() => {
+        partySeekBroadcastTimer = null;
+        if (partyRoom && !partyLeaving && !partyApplyingRemote && playerOverlay.classList.contains("is-playing") && !isMkvActivelySeeking()) {
+          broadcastPartyState(true, {
+            pausedOverride: Boolean(video.paused),
+            actionType: "seeked"
+          });
+        }
+      }, 400);
     }
   }
 });
@@ -13516,7 +13866,8 @@ async function syncFriendRooms() {
         sendMyHello();
       }).catch(() => {});
 
-      room.onUserJoin(pid => {
+      room.onUserJoin(rawPid => {
+        const pid = extractTrysteroPeerId(rawPid);
         if (!pid || pid === slot.selfId) return;
         slot.peers.add(pid);
         sendMyHello(pid);
@@ -13527,7 +13878,9 @@ async function syncFriendRooms() {
         }, 650);
       });
 
-      room.onUserLeave(pid => {
+      room.onUserLeave(rawPid => {
+        const pid = extractTrysteroPeerId(rawPid);
+        if (!pid) return;
         slot.peers.delete(pid);
         const removed = slot.verifiedPeers.delete(pid);
         if (removed) {
@@ -13607,7 +13960,7 @@ function showFriendFloatingBanner({ title, sub = "", actionLabel = "Accept", onA
   if (!el) {
     el = document.createElement("div");
     el.id = "friendActionBanner";
-    el.style.cssText = "position:fixed; top:max(12px, env(safe-area-inset-top)); left:12px; right:12px; max-width:460px; margin:0 auto; z-index:9950; background:rgba(19,22,38,0.96); backdrop-filter:blur(16px); -webkit-backdrop-filter:blur(16px); border:1px solid rgba(167,139,250,0.45); border-radius:16px; padding:12px 14px; box-shadow:0 12px 32px rgba(0,0,0,0.55); display:flex; align-items:center; justify-content:space-between; gap:10px;";
+    el.style.cssText = "position:fixed; top:calc(74px + env(safe-area-inset-top)); left:12px; right:12px; max-width:460px; margin:0 auto; z-index:9950; background:rgba(19,22,38,0.96); backdrop-filter:blur(16px); -webkit-backdrop-filter:blur(16px); border:1px solid rgba(167,139,250,0.45); border-radius:16px; padding:12px 14px; box-shadow:0 12px 32px rgba(0,0,0,0.55); display:flex; align-items:center; justify-content:space-between; gap:10px;";
     document.body.appendChild(el);
   }
   clearTimeout(el._hideTimer);
@@ -13686,33 +14039,21 @@ function handleIncomingPartyFriendReq(data, peerId) {
   appendPartyLog("FRIENDS", `Incoming friend ${data.type} from ${senderName} (dev=${data.deviceId || "-"})`);
 
   if (data.type === "req") {
+    const reqObj = {
+      secret: data.secret,
+      senderPid,
+      senderName,
+      deviceId: data.deviceId || "",
+      friendSelfId: data.friendSelfId || "",
+      ts: Date.now()
+    };
+    partyPendingFriendReqs.set(data.secret, reqObj);
+    refreshWatchPartySheetIfOpen();
     showFriendFloatingBanner({
       title: `${senderName} wants to add you as a friend`,
       sub: "Invite each other to Watch Parties & chat anytime",
       actionLabel: "Accept",
-      onAccept: () => {
-        addOrUpdateFriendRecord({ deviceId: data.deviceId || "", friendId: data.friendSelfId || "", name: senderName, secret: data.secret });
-        const myName = getPartyDisplayName() || activeProfile?.name || (partyIsHost ? "Host" : "Guest");
-        const acceptPayload = {
-          id: `facc_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
-          type: "accept",
-          secret: data.secret,
-          senderId: partySelfId,
-          targetPeerId: senderPid,
-          targetDeviceId: data.deviceId || "",
-          deviceId: getPartyDeviceId(),
-          friendSelfId: getFriendSelfId(),
-          name: myName,
-          ts: Date.now()
-        };
-        try {
-          if (partyFriendReqState) partyFriendReqState.set(acceptPayload);
-          else partySendFriendReq?.(acceptPayload, senderPid);
-        } catch (e) {}
-        appendPartyLog("FRIENDS", `Accepted friend request from ${senderName}`);
-        showToast(`Added ${senderName} to Friends!`);
-        refreshWatchPartySheetIfOpen();
-      }
+      onAccept: () => acceptPendingFriendRequest(data.secret)
     });
   } else if (data.type === "accept") {
     addOrUpdateFriendRecord({ deviceId: data.deviceId || "", friendId: data.friendSelfId || "", name: senderName, secret: data.secret });
@@ -13775,7 +14116,7 @@ function openPartyParticipantSheet(targetPeerId, targetLabel, canPromote = false
   const cleanName = peerInfo?.name || targetLabel || "Guest";
   const existingFriend = findFriendByDeviceId(peerInfo?.deviceId);
 
-  openSheet(existingFriend ? `★ ${cleanName}` : cleanName, "");
+  openSheet(existingFriend ? `★ ${cleanName}` : cleanName, "", { backLabel: "Back", onBack: openWatchPartySheet });
   const body = document.getElementById("sheetBody");
   body.innerHTML = "";
 
@@ -13887,6 +14228,64 @@ function sendDirectMessageToFriend(secret, text) {
   return true;
 }
 
+function acceptPendingFriendRequest(secret) {
+  const req = partyPendingFriendReqs.get(secret);
+  if (!req) return;
+  partyPendingFriendReqs.delete(secret);
+  addOrUpdateFriendRecord({ deviceId: req.deviceId || "", friendId: req.friendSelfId || "", name: req.senderName, secret: req.secret });
+  const myName = getPartyDisplayName() || activeProfile?.name || (partyIsHost ? "Host" : "Guest");
+  const acceptPayload = {
+    id: `facc_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
+    type: "accept",
+    secret: req.secret,
+    senderId: partySelfId,
+    targetPeerId: req.senderPid,
+    targetDeviceId: req.deviceId || "",
+    deviceId: getPartyDeviceId(),
+    friendSelfId: getFriendSelfId(),
+    name: myName,
+    ts: Date.now()
+  };
+  try {
+    if (partyFriendReqState) partyFriendReqState.set(acceptPayload);
+    else partySendFriendReq?.(acceptPayload, req.senderPid);
+  } catch (e) {}
+  appendPartyLog("FRIENDS", `Accepted friend request from ${req.senderName}`);
+  showToast(`Added ${req.senderName} to Friends!`);
+  refreshWatchPartySheetIfOpen();
+}
+
+function renderPendingFriendRequestsInSheet(body) {
+  if (!partyPendingFriendReqs.size) return;
+  const box = document.createElement("div");
+  box.style.cssText = "background:rgba(167,139,250,0.12); border:1px solid rgba(167,139,250,0.38); border-radius:12px; padding:10px 12px; margin:0 0 12px;";
+  const header = document.createElement("div");
+  header.style.cssText = "font-size:0.72rem; color:#c4b5fd; font-weight:700; margin-bottom:7px;";
+  header.textContent = `PENDING FRIEND REQUESTS (${partyPendingFriendReqs.size})`;
+  box.appendChild(header);
+
+  let idx = 0;
+  for (const req of partyPendingFriendReqs.values()) {
+    const row = document.createElement("div");
+    row.style.cssText = "display:flex; align-items:center; justify-content:space-between; gap:8px; padding:6px 0;" + (idx > 0 ? " border-top:1px solid rgba(255,255,255,0.08);" : "");
+    row.innerHTML = `
+      <div style="font-size:0.84rem; font-weight:600; color:#f8fafc; min-width:0; overflow:hidden; text-overflow:ellipsis; white-space:nowrap;">${escHtml(req.senderName)}</div>
+      <div style="display:flex; gap:6px; flex-shrink:0;">
+        <button type="button" class="btn-primary req-acc-btn" style="padding:5px 11px; font-size:0.75rem;">Accept</button>
+        <button type="button" class="btn-secondary req-dis-btn" style="padding:5px 9px; font-size:0.75rem;">✕</button>
+      </div>
+    `;
+    row.querySelector(".req-acc-btn").onclick = () => acceptPendingFriendRequest(req.secret);
+    row.querySelector(".req-dis-btn").onclick = () => {
+      partyPendingFriendReqs.delete(req.secret);
+      openWatchPartySheet();
+    };
+    box.appendChild(row);
+    idx++;
+  }
+  body.appendChild(box);
+}
+
 function renderFriendsSectionInSheet(body, inRoom = false, excludeSecrets = null) {
   const allFriends = loadWatchPartyFriends();
   const friends = (inRoom && excludeSecrets && excludeSecrets.size > 0)
@@ -13948,7 +14347,7 @@ function openFriendChatSheet(secret) {
   updateWatchPartyFriendsBadge();
 
   const online = isFriendOnline(secret);
-  openSheet(friend.name, "");
+  openSheet(friend.name, "", { backLabel: "Back", onBack: () => { activeFriendChatSecret = ""; openWatchPartySheet(); } });
   const body = document.getElementById("sheetBody");
   body.innerHTML = "";
 
