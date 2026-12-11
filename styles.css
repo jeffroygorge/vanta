@@ -2918,27 +2918,36 @@ body.vanta-player-force-land #friendActionBanner {
   animation: vantaTabEnter 0.18s cubic-bezier(0.22, 1, 0.36, 1) both;
 }
 #profileStartupOverlay {
-  opacity: 0;
-  transition: opacity 0.24s cubic-bezier(0.22, 1, 0.36, 1), transform 0.24s cubic-bezier(0.22, 1, 0.36, 1);
-}
-#profileStartupOverlay.is-visible {
   opacity: 1;
-  transform: scale(1);
+  transition: opacity 0.22s ease;
 }
 #profileStartupOverlay.is-closing {
   opacity: 0;
-  transform: scale(1.03);
   pointer-events: none;
 }
+.startup-header-text {
+  transition: opacity 0.16s ease;
+}
+#profileStartupOverlay.is-picking .startup-header-text {
+  opacity: 0.32;
+}
 .startup-profile-card {
-  animation: vantaFadeUp 0.32s cubic-bezier(0.22, 1, 0.36, 1) both;
-  transition: transform 0.15s cubic-bezier(0.22, 1, 0.36, 1), opacity 0.15s ease;
+  transition: transform 0.2s cubic-bezier(0.22, 1, 0.36, 1), opacity 0.16s ease;
 }
 .startup-profile-card:active {
+  transform: scale(0.94);
+}
+#profileStartupOverlay.is-picking .startup-profile-card:not(.is-selected) {
+  opacity: 0.18;
   transform: scale(0.92);
+  pointer-events: none;
+}
+#profileStartupOverlay.is-picking .startup-profile-card.is-selected {
+  transform: scale(1.06);
+  pointer-events: none;
 }
 .startup-pin-wrap {
-  animation: vantaFadeUp 0.24s cubic-bezier(0.22, 1, 0.36, 1) both;
+  animation: vantaFadeUp 0.2s cubic-bezier(0.22, 1, 0.36, 1) both;
 }
 .settings-gear-btn,
 .btn-primary,
@@ -2970,66 +2979,83 @@ body.vanta-player-force-land #friendActionBanner {
   }
 }
 
-/* v0.4.19 Startup Picker Rotation Hide, Avatar Center-Stage Glow & Home Row Cascade */
+/* v0.4.20 Startup Picker Rotation Hide & Zero-Jump Fixed Search Overlay */
 body.startup-picker-open > :not(#profileStartupOverlay) {
   visibility: hidden !important;
 }
-#profileStartupOverlay.is-closing.is-staging {
-  opacity: 0;
-  transform: scale(1.12);
-  transition: opacity 0.26s cubic-bezier(0.22, 1, 0.36, 1), transform 0.26s cubic-bezier(0.22, 1, 0.36, 1);
+.top-bar-wrap .search-pill {
+  cursor: pointer;
 }
-@keyframes vantaStageIn {
-  from { opacity: 0; transform: scale(0.84); }
-  to { opacity: 1; transform: scale(1); }
-}
-@keyframes vantaHaloPulse {
-  0%, 100% { transform: scale(1); opacity: 0.62; }
-  50% { transform: scale(1.12); opacity: 0.92; }
-}
-@keyframes vantaHomeCascade {
-  from { opacity: 0; transform: translate3d(0, 14px, 0); }
-  to { opacity: 1; transform: translate3d(0, 0, 0); }
-}
-.startup-stage-wrap {
-  display: flex;
-  flex-direction: column;
-  align-items: center;
-  justify-content: center;
-  text-align: center;
-  animation: vantaStageIn 0.22s cubic-bezier(0.22, 1, 0.36, 1) both;
-}
-.startup-stage-avatar-ring {
-  position: relative;
-  padding: 5px;
-  border-radius: 50%;
-  display: flex;
-  align-items: center;
-  justify-content: center;
-}
-.startup-stage-avatar-ring::before {
-  content: "";
-  position: absolute;
-  inset: -14px;
-  border-radius: 50%;
-  background: radial-gradient(circle, var(--stage-color, #6366f1) 0%, transparent 68%);
-  opacity: 0.55;
-  filter: blur(12px);
+.top-bar-wrap #globalSearch {
   pointer-events: none;
-  animation: vantaHaloPulse 1.5s ease-in-out infinite;
 }
-.startup-stage-avatar-ring > div {
-  position: relative;
-  z-index: 1;
+#searchView {
+  position: fixed;
+  inset: 0;
+  z-index: 78;
+  background:
+    radial-gradient(ellipse 110% 52% at 50% -4%, rgba(99, 102, 241, 0.22) 0%, rgba(124, 58, 237, 0.08) 42%, rgba(6, 7, 12, 0) 74%),
+    linear-gradient(180deg, var(--bg-top) 0%, var(--bg-mid) 45%, var(--bg-bottom) 100%);
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  -webkit-overflow-scrolling: touch;
+  padding-top: calc(78px + env(safe-area-inset-top));
+  padding-bottom: calc(36px + env(safe-area-inset-bottom));
+  opacity: 0;
+  transform: translate3d(0, 8px, 0);
+  transition: opacity 0.18s ease, transform 0.2s cubic-bezier(0.22, 1, 0.36, 1);
 }
-.home-row-cascade {
-  animation: vantaHomeCascade 0.32s cubic-bezier(0.22, 1, 0.36, 1) both;
+#searchView.is-open {
+  opacity: 1;
+  transform: translate3d(0, 0, 0);
 }
-
+.search-overlay-header {
+  position: fixed;
+  top: 0;
+  left: 0;
+  right: 0;
+  z-index: 79;
+  padding: calc(16px + env(safe-area-inset-top)) 14px 12px;
+  background: linear-gradient(180deg, rgba(31, 26, 62, 0.96) 0%, rgba(18, 18, 38, 0.72) 76%, rgba(16, 16, 32, 0) 100%);
+  display: flex;
+  align-items: center;
+  gap: 10px;
+}
+.search-overlay-form {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+}
+.search-overlay-pill {
+  width: 100%;
+}
+.search-cancel-btn {
+  background: transparent;
+  border: none;
+  color: #a5b4fc;
+  font-size: 0.94rem;
+  font-weight: 600;
+  padding: 8px 4px;
+  cursor: pointer;
+  flex-shrink: 0;
+  transition: opacity 0.14s ease, transform 0.14s ease;
+}
+.search-cancel-btn:active {
+  opacity: 0.7;
+  transform: scale(0.95);
+}
+@media (min-width: 768px) {
+  .search-overlay-header {
+    padding-left: 28px;
+    padding-right: 28px;
+    justify-content: center;
+  }
+  .search-overlay-form {
+    max-width: 620px;
+  }
+}
 @media (prefers-reduced-motion: reduce) {
-  .startup-stage-wrap,
-  .startup-stage-avatar-ring::before,
-  .home-row-cascade {
-    animation: none !important;
+  #searchView {
+    transition: none !important;
   }
 }

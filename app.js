@@ -7,7 +7,7 @@ if (typeof Promise.withResolvers !== "function") {
   };
 }
 
-const APP_VERSION = "v0.4.19";
+const APP_VERSION = "v0.4.20";
 
 // --- Persistent Crash Log Ring Buffer (survives iOS Jetsam reloads) ---
 const CRASH_LOG_KEY = "vanta_crash_log";
@@ -1368,12 +1368,14 @@ function syncBodyScrollLock() {
   const playerOpen = !document.getElementById("playerOverlay").classList.contains("hidden");
   const detailEl = document.getElementById("detailView");
   const seeAllEl = document.getElementById("seeAllView");
+  const searchEl = document.getElementById("searchView");
   const sheetEl = document.getElementById("bottomSheet");
   const startupEl = document.getElementById("profileStartupOverlay");
   const startupOpen = Boolean(startupEl && !startupEl.classList.contains("hidden"));
   const anyOpen =
     playerOpen ||
     startupOpen ||
+    (searchEl && !searchEl.classList.contains("hidden") && searchEl.classList.contains("is-open")) ||
     (!detailEl.classList.contains("hidden") && detailEl.classList.contains("is-open")) ||
     (!seeAllEl.classList.contains("hidden") && seeAllEl.classList.contains("is-open")) ||
     (!sheetEl.classList.contains("hidden") && sheetEl.classList.contains("is-open"));
@@ -1535,7 +1537,6 @@ async function init() {
   }
   let lockedSelectScrollY = null;
   let lockedSelectAt = 0;
-  let searchPreFocusScrollY = null;
   const isScrollLockedControl = el => Boolean(el && el.tagName === "SELECT");
   const restoreSelectScroll = () => {
     if (lockedSelectScrollY === null) return;
@@ -1552,18 +1553,6 @@ async function init() {
   document.addEventListener("pointerdown", captureSelectScroll, { capture: true, passive: true });
   document.addEventListener("touchstart", captureSelectScroll, { capture: true, passive: true });
   document.addEventListener("focusin", e => {
-    if (e.target && e.target.id === "globalSearch") {
-      const searchHidden = document.getElementById("searchView")?.classList.contains("hidden");
-      const curY = window.scrollY || document.documentElement.scrollTop || 0;
-      if (searchHidden && curY > 4) {
-        searchPreFocusScrollY = curY;
-        try { window.scrollTo({ top: 0, behavior: "instant" }); }
-        catch (err) { window.scrollTo(0, 0); }
-      } else {
-        searchPreFocusScrollY = null;
-      }
-      return;
-    }
     if (isScrollLockedControl(e.target) && lockedSelectScrollY !== null && (Date.now() - lockedSelectAt) < 800) {
       restoreSelectScroll();
       requestAnimationFrame(restoreSelectScroll);
@@ -1578,21 +1567,8 @@ async function init() {
   });
   document.addEventListener("focusout", e => {
     if (e.target && /^(INPUT|TEXTAREA|SELECT)$/.test(e.target.tagName)) {
-      if (e.target.closest("#profileStartupOverlay")) {
+      if (e.target.closest("#profileStartupOverlay") || e.target.closest("#searchView")) {
         setTimeout(repinBottomNav, 60);
-        return;
-      }
-      if (e.target.id === "globalSearch") {
-        const searchActive = !document.getElementById("searchView")?.classList.contains("hidden");
-        const restoreY = (!searchActive && searchPreFocusScrollY !== null) ? searchPreFocusScrollY : null;
-        searchPreFocusScrollY = null;
-        setTimeout(() => {
-          if (restoreY !== null) {
-            try { window.scrollTo({ top: restoreY, behavior: "instant" }); }
-            catch (err) { window.scrollTo(0, restoreY); }
-          }
-          repinBottomNav();
-        }, 80);
         return;
       }
       const wasLockedCtrl = isScrollLockedControl(e.target);
@@ -1625,6 +1601,7 @@ async function init() {
     while (body.firstChild) inner.appendChild(body.firstChild);
     body.appendChild(inner);
   });
+  initSearchOverlay();
   initDownloadToastSwipe();
   initNativeGestures();
   applySubtitleAppearance();
@@ -1721,10 +1698,11 @@ function goToSignIn() {
 
 function switchTab(tab, force = false) {
   const prevTab = activeTab;
-  const searchWasHidden = document.getElementById("searchView").classList.contains("hidden");
+  const searchEl = document.getElementById("searchView");
+  const searchWasHidden = !searchEl || searchEl.classList.contains("hidden");
   if (prevTab === tab && !force) {
     if (!searchWasHidden) {
-      clearSearch();
+      closeSearchOverlay(true);
       return;
     }
     try { window.scrollTo({ top: 0, behavior: "smooth" }); }
@@ -1735,7 +1713,7 @@ function switchTab(tab, force = false) {
     tabScrollPositions[prevTab] = window.scrollY || document.documentElement.scrollTop || 0;
   }
   activeTab = tab;
-  document.getElementById("searchView").classList.add("hidden");
+  if (!searchWasHidden) closeSearchOverlay(false);
   ["home", "discover", "library", "live", "downloads", "settings"].forEach(t => {
     const tabEl = document.getElementById(`${t}Tab`);
     const isTarget = t === tab;
@@ -2291,57 +2269,42 @@ function resetStateForProfileSwitch() {
   leaveAllFriendRooms();
   const searchInEl = document.getElementById("globalSearch");
   if (searchInEl) searchInEl.value = "";
+  const overlayInEl = document.getElementById("overlaySearchInput");
+  if (overlayInEl) overlayInEl.value = "";
   document.getElementById("clearSearchBtn")?.classList.add("hidden");
-  document.getElementById("searchView")?.classList.add("hidden");
+  document.getElementById("overlayClearSearchBtn")?.classList.add("hidden");
+  closeSearchOverlay(true);
   searchResultsCache = { all: [], movie: [], series: [] };
   renderPosterRail("cwRail", "cwSection", [], true);
   renderHomeSkeleton(3);
   if (activeTab === "library") renderLibraryTab();
 }
 
-function triggerHomeRowCascade() {
-  if (activeTab !== "home") return;
-  const targets = [];
-  const cw = document.getElementById("cwSection");
-  if (cw && !cw.classList.contains("hidden")) targets.push(cw);
-  const rows = document.querySelectorAll("#homeCatalogRows > section.section");
-  for (let i = 0; i < Math.min(4, rows.length); i++) targets.push(rows[i]);
-  targets.forEach((sec, idx) => {
-    sec.classList.remove("home-row-cascade");
-    sec.style.animationDelay = `${idx * 45}ms`;
-    void sec.offsetWidth;
-    sec.classList.add("home-row-cascade");
-    clearTimeout(sec._cascadeTimer);
-    sec._cascadeTimer = setTimeout(() => {
-      sec.classList.remove("home-row-cascade");
-      sec.style.animationDelay = "";
-    }, 520 + idx * 45);
-  });
-}
-
-function closeStartupProfileScreen(withHomeCascade = true) {
+function closeStartupProfileScreen() {
   const el = document.getElementById("profileStartupOverlay");
-  document.body.classList.remove("startup-picker-open");
-  if (!el || el.classList.contains("hidden")) return;
+  if (!el || el.classList.contains("hidden")) {
+    document.body.classList.remove("startup-picker-open");
+    return;
+  }
   if (document.activeElement && el.contains(document.activeElement)) {
     try { document.activeElement.blur(); } catch (e) {}
   }
   clearTimeout(el._closeTimer);
-  el.classList.remove("is-visible");
-  el.classList.add("is-closing");
-  if (withHomeCascade) triggerHomeRowCascade();
   const resetTop = () => {
-    try { window.scrollTo({ top: 0, behavior: "instant" }); }
-    catch (e) { window.scrollTo(0, 0); }
+    if ((window.scrollY || document.documentElement.scrollTop || 0) > 0) {
+      try { window.scrollTo({ top: 0, behavior: "instant" }); }
+      catch (e) { window.scrollTo(0, 0); }
+    }
   };
   resetTop();
-  setTimeout(resetTop, 80);
-  setTimeout(resetTop, 220);
+  document.body.classList.remove("startup-picker-open");
+  el.classList.add("is-closing");
+  setTimeout(resetTop, 90);
   el._closeTimer = setTimeout(() => {
     el.classList.add("hidden");
-    el.classList.remove("is-closing", "is-staging");
+    el.classList.remove("is-closing", "is-picking");
     syncBodyScrollLock();
-  }, 260);
+  }, 220);
 }
 
 async function completeProfileActivation(profile, pin = "", key = masterAuthKey, isInitialLogin = false, errEl = null, pendingEmail = "") {
@@ -2409,37 +2372,22 @@ function openStartupProfileScreen(profiles = cachedAccountProfiles, opts = {}) {
     } catch (e) {}
   };
 
-  const showStartupProfileStage = (profile, idx = 0, subLabel = "") => {
-    inPinView = true;
-    const color = getProfileColor(profile?.id, idx);
-    overlay.classList.add("is-staging");
-    overlay.style.background = `radial-gradient(circle at 50% 42%, ${color}33 0%, #15142c 44%, #0b0c16 78%)`;
-    overlay.innerHTML = `
-      <div class="startup-stage-wrap">
-        <div class="startup-stage-avatar-ring" style="--stage-color:${color}; border:2px solid ${color}88;">
-          ${buildProfileAvatarHtml(profile, 92, idx, false)}
-        </div>
-        <div style="margin-top:16px; font-size:1.18rem; font-weight:700; color:#fff;">${escHtml(profile?.name || "Profile")}</div>
-        ${subLabel ? `<div style="margin-top:5px; font-size:0.8rem; color:var(--muted);">${escHtml(subLabel)}</div>` : ""}
-      </div>
-    `;
-  };
-
   const renderGrid = () => {
     inPinView = false;
-    overlay.classList.remove("is-staging");
-    overlay.style.background = "radial-gradient(circle at 50% 18%, #231e46 0%, #0b0c16 68%)";
+    overlay.classList.remove("is-picking");
     overlay.innerHTML = `
       <div style="width:100%; max-width:440px; text-align:center;">
-        <div style="font-size:1.55rem; font-weight:800; letter-spacing:-0.02em; color:#fff; margin-bottom:6px;">Who's Watching?</div>
-        <div style="font-size:0.84rem; color:var(--muted); margin-bottom:28px;">${escHtml(displayEmail || "Select a profile")}</div>
+        <div class="startup-header-text">
+          <div style="font-size:1.55rem; font-weight:800; letter-spacing:-0.02em; color:#fff; margin-bottom:6px;">Who's Watching?</div>
+          <div style="font-size:0.84rem; color:var(--muted); margin-bottom:28px;">${escHtml(displayEmail || "Select a profile")}</div>
+        </div>
         <div id="startupProfileGrid" style="display:flex; flex-wrap:wrap; justify-content:center; gap:22px 24px;"></div>
-        ${isInitialLogin ? `<div style="margin-top:26px;"><button id="startupCancelLoginBtn" type="button" class="btn-secondary" style="padding:9px 20px; font-size:0.84rem;">Cancel Sign In</button></div>` : ""}
+        ${isInitialLogin ? `<div class="startup-header-text" style="margin-top:26px;"><button id="startupCancelLoginBtn" type="button" class="btn-secondary" style="padding:9px 20px; font-size:0.84rem;">Cancel Sign In</button></div>` : ""}
       </div>
     `;
     if (isInitialLogin) {
       overlay.querySelector("#startupCancelLoginBtn").onclick = () => {
-        closeStartupProfileScreen(false);
+        closeStartupProfileScreen();
         const btn = document.getElementById("authActionBtn");
         if (btn) btn.textContent = "Sign In & Sync";
       };
@@ -2450,30 +2398,35 @@ function openStartupProfileScreen(profiles = cachedAccountProfiles, opts = {}) {
       const card = document.createElement("button");
       card.type = "button";
       card.className = "startup-profile-card";
-      card.style.cssText = `background:none; border:none; padding:6px; cursor:pointer; display:flex; flex-direction:column; align-items:center; width:104px; color:#fff; -webkit-tap-highlight-color:transparent; animation-delay:${Math.min(idx * 55, 280)}ms;`;
+      card.style.cssText = "background:none; border:none; padding:6px; cursor:pointer; display:flex; flex-direction:column; align-items:center; width:104px; color:#fff; -webkit-tap-highlight-color:transparent;";
       card.innerHTML = `
         <div style="padding:3px; border-radius:50%; border:2px solid ${isCurrent ? "var(--progress)" : "transparent"}; transition:transform 0.15s ease;">
           ${buildProfileAvatarHtml(p, 76, idx, p.hasPin)}
         </div>
         <div style="margin-top:10px; font-size:0.9rem; font-weight:600; color:#f1f5f9; max-width:100%; overflow:hidden; text-overflow:ellipsis; white-space:nowrap;">${escHtml(p.name)}</div>
-        ${isCurrent ? `<div style="margin-top:2px; font-size:0.7rem; color:var(--muted);">Current</div>` : ""}
+        <div class="startup-card-sub" style="margin-top:2px; font-size:0.7rem; color:var(--muted); min-height:14px;">${isCurrent ? "Current" : ""}</div>
       `;
       card.onclick = async () => {
+        if (overlay.classList.contains("is-picking")) return;
         if (p.hasPin) {
           renderStartupPin(p, idx);
           return;
         }
+        overlay.classList.add("is-picking");
+        card.classList.add("is-selected");
         if (isCurrent) {
           markProfilePickedThisSession();
-          showStartupProfileStage(p, idx, "");
-          setTimeout(() => closeStartupProfileScreen(true), 230);
+          setTimeout(() => closeStartupProfileScreen(), 150);
           return;
         }
-        showStartupProfileStage(p, idx, "Switching profile...");
+        const subEl = card.querySelector(".startup-card-sub");
+        if (subEl) subEl.textContent = "Switching...";
         try {
           await completeProfileActivation(p, "", authKeyForSwitch, isInitialLogin, null, displayEmail);
         } catch (err) {
-          renderGrid();
+          overlay.classList.remove("is-picking");
+          card.classList.remove("is-selected");
+          if (subEl) subEl.textContent = "";
           showToast(err?.message || "Could not switch profile.", 3200);
           refreshStartupProfilesLive();
         }
@@ -2512,16 +2465,15 @@ function openStartupProfileScreen(profiles = cachedAccountProfiles, opts = {}) {
         if (!isInitialLogin && activeProfile?.id === profile.id) {
           await switchStremioProfile(profile.id, pinVal, authKeyForSwitch);
           markProfilePickedThisSession();
-          showStartupProfileStage(profile, idx, "");
-          setTimeout(() => closeStartupProfileScreen(true), 230);
+          closeStartupProfileScreen();
           return;
         }
-        showStartupProfileStage(profile, idx, "Switching profile...");
         await completeProfileActivation(profile, pinVal, authKeyForSwitch, isInitialLogin, errEl, displayEmail);
       } catch (err) {
-        renderStartupPin(profile, idx);
-        const newErr = document.getElementById("startupPinErr");
-        if (newErr) newErr.textContent = err?.message || "Invalid PIN.";
+        errEl.textContent = err?.message || "Invalid PIN.";
+        submitBtn.disabled = false;
+        submitBtn.textContent = "Unlock";
+        if (pinInput) { pinInput.value = ""; pinInput.focus(); }
       }
     };
 
@@ -2533,10 +2485,8 @@ function openStartupProfileScreen(profiles = cachedAccountProfiles, opts = {}) {
 
   renderGrid();
   clearTimeout(overlay._closeTimer);
-  overlay.classList.remove("hidden", "is-closing", "is-visible", "is-staging");
+  overlay.classList.remove("hidden", "is-closing", "is-picking");
   document.body.classList.add("startup-picker-open");
-  void overlay.offsetWidth;
-  overlay.classList.add("is-visible");
   syncBodyScrollLock();
   refreshStartupProfilesLive();
 }
@@ -4637,17 +4587,155 @@ async function loadDiscover(append = false) {
   }
 }
 
+let searchOverlayReady = false;
+
+function initSearchOverlay() {
+  if (searchOverlayReady) return;
+  const searchView = document.getElementById("searchView");
+  const topInput = document.getElementById("globalSearch");
+  const topPill = topInput?.closest(".search-pill");
+  if (!searchView || !topInput || !topPill) return;
+  searchOverlayReady = true;
+
+  // Turn the top bar search pill into a non-focusing trigger so tapping it never shifts iOS viewport
+  topInput.readOnly = true;
+  topInput.tabIndex = -1;
+  topInput.setAttribute("inputmode", "none");
+  topInput.setAttribute("aria-hidden", "true");
+
+  const openTrigger = e => {
+    if (e.target.closest("#clearSearchBtn")) return;
+    e.preventDefault();
+    openSearchOverlay();
+  };
+  topPill.addEventListener("click", openTrigger);
+
+  // Build fixed Search Overlay header inside #searchView
+  if (!document.getElementById("searchOverlayHeader")) {
+    const hdr = document.createElement("div");
+    hdr.id = "searchOverlayHeader";
+    hdr.className = "search-overlay-header";
+    hdr.innerHTML = `
+      <form id="searchOverlayForm" class="search-overlay-form" action="javascript:void(0)">
+        <div class="search-pill search-overlay-pill">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><circle cx="11" cy="11" r="8"></circle><line x1="21" y1="21" x2="16.65" y2="16.65"></line></svg>
+          <input id="overlaySearchInput" type="search" placeholder="${escHtml(topInput.placeholder || "Search movies & shows...")}" autocomplete="off" autocorrect="off" autocapitalize="off" spellcheck="false" enterkeyhint="search" />
+          <button id="overlayClearSearchBtn" type="button" class="clear-search hidden" aria-label="Clear search">✕</button>
+        </div>
+      </form>
+      <button id="searchCancelBtn" type="button" class="search-cancel-btn">Cancel</button>
+    `;
+    searchView.insertBefore(hdr, searchView.firstChild);
+
+    const overlayIn = hdr.querySelector("#overlaySearchInput");
+    const overlayClear = hdr.querySelector("#overlayClearSearchBtn");
+    const overlayForm = hdr.querySelector("#searchOverlayForm");
+    const cancelBtn = hdr.querySelector("#searchCancelBtn");
+
+    overlayIn.addEventListener("input", handleSearchInput);
+    overlayIn.addEventListener("keydown", e => {
+      if (e.key === "Enter") {
+        e.preventDefault();
+        runSearch();
+      } else if (e.key === "Escape") {
+        e.preventDefault();
+        closeSearchOverlay(true);
+      }
+    });
+    overlayForm.addEventListener("submit", e => {
+      e.preventDefault();
+      runSearch();
+    });
+    overlayClear.addEventListener("click", () => {
+      overlayIn.value = "";
+      topInput.value = "";
+      overlayClear.classList.add("hidden");
+      document.getElementById("clearSearchBtn")?.classList.add("hidden");
+      searchResultsCache = { all: [], movie: [], series: [] };
+      const grid = document.getElementById("searchGrid");
+      if (grid) grid.innerHTML = `<div class="empty-msg" style="grid-column:1/-1;">Search movies and TV shows.</div>`;
+      try { overlayIn.focus({ preventScroll: true }); } catch (err) { overlayIn.focus(); }
+    });
+    cancelBtn.addEventListener("click", () => closeSearchOverlay(true));
+  }
+}
+
+function openSearchOverlay() {
+  initSearchOverlay();
+  const searchView = document.getElementById("searchView");
+  const overlayIn = document.getElementById("overlaySearchInput");
+  const topInput = document.getElementById("globalSearch");
+  const overlayClear = document.getElementById("overlayClearSearchBtn");
+  if (!searchView) return;
+
+  clearTimeout(searchView._closeTimer);
+  searchView.classList.remove("hidden");
+  searchView.scrollTop = 0;
+
+  if (overlayIn) {
+    if (!overlayIn.value && topInput?.value) overlayIn.value = topInput.value;
+    if (overlayClear) overlayClear.classList.toggle("hidden", !overlayIn.value.trim());
+    if (!overlayIn.value.trim() && !searchResultsCache.all.length) {
+      const grid = document.getElementById("searchGrid");
+      if (grid) grid.innerHTML = `<div class="empty-msg" style="grid-column:1/-1;">Search movies and TV shows.</div>`;
+    }
+  }
+
+  void searchView.offsetWidth;
+  searchView.classList.add("is-open");
+  syncBodyScrollLock();
+
+  // Focus synchronously inside tap handler so iOS keyboard opens on first tap with zero viewport jump
+  if (overlayIn) {
+    try { overlayIn.focus({ preventScroll: true }); }
+    catch (err) { overlayIn.focus(); }
+  }
+}
+
+function closeSearchOverlay(clearQuery = false) {
+  const searchView = document.getElementById("searchView");
+  const overlayIn = document.getElementById("overlaySearchInput");
+  const topInput = document.getElementById("globalSearch");
+  if (overlayIn && document.activeElement === overlayIn) {
+    try { overlayIn.blur(); } catch (e) {}
+  }
+  if (clearQuery) {
+    if (overlayIn) overlayIn.value = "";
+    if (topInput) topInput.value = "";
+    document.getElementById("overlayClearSearchBtn")?.classList.add("hidden");
+    document.getElementById("clearSearchBtn")?.classList.add("hidden");
+    searchResultsCache = { all: [], movie: [], series: [] };
+  }
+  if (!searchView || searchView.classList.contains("hidden")) {
+    syncBodyScrollLock();
+    return;
+  }
+  clearTimeout(searchView._closeTimer);
+  searchView.classList.remove("is-open");
+  syncBodyScrollLock();
+  searchView._closeTimer = setTimeout(() => {
+    if (!searchView.classList.contains("is-open")) {
+      searchView.classList.add("hidden");
+    }
+  }, 200);
+}
+
 function handleSearchInput() {
-  const val = document.getElementById("globalSearch").value.trim();
-  document.getElementById("clearSearchBtn").classList.toggle("hidden", !val);
-  if (!val) clearSearch();
+  const overlayIn = document.getElementById("overlaySearchInput");
+  const topInput = document.getElementById("globalSearch");
+  const val = (overlayIn ? overlayIn.value : (topInput?.value || "")).trim();
+  if (overlayIn && topInput) topInput.value = overlayIn.value;
+  document.getElementById("overlayClearSearchBtn")?.classList.toggle("hidden", !val);
+  document.getElementById("clearSearchBtn")?.classList.toggle("hidden", !val);
+  if (!val) {
+    searchResultsCache = { all: [], movie: [], series: [] };
+    const grid = document.getElementById("searchGrid");
+    if (grid) grid.innerHTML = `<div class="empty-msg" style="grid-column:1/-1;">Search movies and TV shows.</div>`;
+  }
 }
 
 function clearSearch() {
-  document.getElementById("globalSearch").value = "";
-  document.getElementById("clearSearchBtn").classList.add("hidden");
-  document.getElementById("searchView").classList.add("hidden");
-  switchTab(activeTab, true);
+  closeSearchOverlay(true);
 }
 
 function setSearchFilter(mode) {
@@ -4672,18 +4760,23 @@ function renderSearchGrid() {
 }
 
 async function runSearch() {
-  const q = document.getElementById("globalSearch").value.trim();
+  const overlayIn = document.getElementById("overlaySearchInput");
+  const topInput = document.getElementById("globalSearch");
+  const q = (overlayIn ? overlayIn.value : (topInput?.value || "")).trim();
   if (!q) return;
+  if (topInput) topInput.value = q;
   if (!navigator.onLine) {
     showToast("Offline Mode — Search requires an internet connection.");
     return;
   }
-  if (document.getElementById("searchView").classList.contains("hidden") && activeTab) {
-    tabScrollPositions[activeTab] = window.scrollY || document.documentElement.scrollTop || 0;
+  const searchView = document.getElementById("searchView");
+  if (searchView && searchView.classList.contains("hidden")) {
+    openSearchOverlay();
   }
-  ["homeTab", "discoverTab", "libraryTab", "liveTab", "downloadsTab", "settingsTab"].forEach(id => document.getElementById(id).classList.add("hidden"));
-  document.getElementById("searchView").classList.remove("hidden");
-  window.scrollTo(0, 0);
+  if (overlayIn) {
+    try { overlayIn.blur(); } catch (e) {}
+  }
+  if (searchView) searchView.scrollTop = 0;
 
   const grid = document.getElementById("searchGrid");
   grid.innerHTML = `<div class="empty-msg" style="grid-column:1/-1;">Searching...</div>`;
