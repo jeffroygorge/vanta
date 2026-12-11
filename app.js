@@ -7,7 +7,7 @@ if (typeof Promise.withResolvers !== "function") {
   };
 }
 
-const APP_VERSION = "v0.4.15";
+const APP_VERSION = "v0.4.16";
 
 // --- Persistent Crash Log Ring Buffer (survives iOS Jetsam reloads) ---
 const CRASH_LOG_KEY = "vanta_crash_log";
@@ -1587,6 +1587,7 @@ async function init() {
   }
   let lockedSelectScrollY = null;
   let lockedSelectAt = 0;
+  const isScrollLockedControl = el => Boolean(el && (el.tagName === "SELECT" || el.id === "globalSearch"));
   const restoreSelectScroll = () => {
     if (lockedSelectScrollY === null) return;
     const y = lockedSelectScrollY;
@@ -1594,7 +1595,7 @@ async function init() {
     catch (err) { window.scrollTo(0, y); }
   };
   const captureSelectScroll = e => {
-    if (e.target && e.target.tagName === "SELECT") {
+    if (isScrollLockedControl(e.target)) {
       lockedSelectScrollY = window.scrollY || document.documentElement.scrollTop || 0;
       lockedSelectAt = Date.now();
     }
@@ -1602,11 +1603,12 @@ async function init() {
   document.addEventListener("pointerdown", captureSelectScroll, { capture: true, passive: true });
   document.addEventListener("touchstart", captureSelectScroll, { capture: true, passive: true });
   document.addEventListener("focusin", e => {
-    if (e.target && e.target.tagName === "SELECT" && lockedSelectScrollY !== null && (Date.now() - lockedSelectAt) < 800) {
+    if (isScrollLockedControl(e.target) && lockedSelectScrollY !== null && (Date.now() - lockedSelectAt) < 800) {
       restoreSelectScroll();
       requestAnimationFrame(restoreSelectScroll);
       setTimeout(restoreSelectScroll, 50);
       setTimeout(restoreSelectScroll, 150);
+      if (e.target.id === "globalSearch") setTimeout(restoreSelectScroll, 300);
     }
   });
   document.addEventListener("change", e => {
@@ -1616,9 +1618,19 @@ async function init() {
   });
   document.addEventListener("focusout", e => {
     if (e.target && /^(INPUT|TEXTAREA|SELECT)$/.test(e.target.tagName)) {
-      const wasSelect = e.target.tagName === "SELECT";
-      const targetY = (wasSelect && lockedSelectScrollY !== null) ? lockedSelectScrollY : window.scrollY;
-      if (wasSelect) lockedSelectScrollY = null;
+      if (e.target.closest("#profileStartupOverlay")) {
+        setTimeout(repinBottomNav, 60);
+        return;
+      }
+      const wasLockedCtrl = isScrollLockedControl(e.target);
+      const searchActive = e.target.id === "globalSearch" && !document.getElementById("searchView")?.classList.contains("hidden");
+      if (searchActive) {
+        lockedSelectScrollY = null;
+        setTimeout(repinBottomNav, 60);
+        return;
+      }
+      const targetY = (wasLockedCtrl && lockedSelectScrollY !== null) ? lockedSelectScrollY : window.scrollY;
+      if (wasLockedCtrl) lockedSelectScrollY = null;
       setTimeout(() => {
         try { window.scrollTo({ top: targetY, behavior: "instant" }); }
         catch (err) { window.scrollTo(0, targetY); }
@@ -2309,8 +2321,18 @@ function resetStateForProfileSwitch() {
 function closeStartupProfileScreen() {
   const el = document.getElementById("profileStartupOverlay");
   if (!el) return;
+  if (document.activeElement && el.contains(document.activeElement)) {
+    try { document.activeElement.blur(); } catch (e) {}
+  }
   el.classList.add("hidden");
   syncBodyScrollLock();
+  const resetTop = () => {
+    try { window.scrollTo({ top: 0, behavior: "instant" }); }
+    catch (e) { window.scrollTo(0, 0); }
+  };
+  resetTop();
+  setTimeout(resetTop, 80);
+  setTimeout(resetTop, 220);
 }
 
 async function completeProfileActivation(profile, pin = "", key = masterAuthKey, isInitialLogin = false, errEl = null, pendingEmail = "") {
@@ -8947,6 +8969,7 @@ function seekRelative(delta) {
   const nextT = Math.max(0, Math.min(video.duration, base + delta));
   rapidSeekTarget = nextT;
   rapidSeekTs = now;
+  markPartyLocalSeek(2500);
   video.currentTime = nextT;
   if (!isScrubbing) {
     const pct = (nextT / video.duration) * 100;
@@ -9026,6 +9049,7 @@ function onScrubChange() {
     const targetT = (pct / 100) * dur;
     document.getElementById("curTimeLabel").textContent = formatTime(targetT);
     document.getElementById("remTimeLabel").textContent = "-" + formatTime(Math.max(0, dur - targetT));
+    markPartyLocalSeek(2500);
     try { video.currentTime = targetT; } catch (e) {}
   }
   setScrubVisual(pct);
@@ -11449,7 +11473,14 @@ let partyLastPeerSeenAt = 0;
 let partyLeaving = false;
 let partySeekBroadcastTimer = null;
 let partyDeferredSeekState = null;
+let partyLocalSeekUntil = 0;
 const partyPendingFriendReqs = new Map();
+
+function markPartyLocalSeek(windowMs = 2500) {
+  if (!partyRoom || (!partyIsHost && !partyAllowGuestControls)) return;
+  partySuppressBroadcastUntil = 0;
+  partyLocalSeekUntil = Date.now() + windowMs;
+}
 
 function extractTrysteroPeerId(p) {
   if (!p) return "";
@@ -12044,6 +12075,7 @@ function startPartyHostHeartbeat() {
   if (partyHeartbeatTimer) { clearInterval(partyHeartbeatTimer); partyHeartbeatTimer = null; }
   partyHeartbeatTimer = setInterval(() => {
     if (!partyIsHost || !partyRoom || video.paused || !hasActivePartyPlayer()) return;
+    if (partyApplyingRemote || video.seeking || isMkvActivelySeeking() || Date.now() < partyLocalSeekUntil) return;
     if (video.readyState < 3) return; // Stall-safe: do not broadcast while buffering/stalled
     const nowT = Number.isFinite(video.currentTime) ? video.currentTime : 0;
     if (partyLastHeartbeatTime !== null && Math.abs(nowT - partyLastHeartbeatTime) < 0.25) return;
@@ -12181,25 +12213,17 @@ function syncLivePartyPeerCount(skipSheetRefresh = false) {
       const peersObj = partyRoom.getPeers();
       if (peersObj && typeof peersObj === "object") {
         const liveSet = new Set(Object.keys(peersObj).filter(pid => pid && pid !== partySelfId));
-        for (const pid of liveSet) {
-          if (!partyActivePeers.has(pid)) {
+        // Trystero's getPeers() keys are WebRTC peerIds whereas onUserJoin/onUserLeave use userIds.
+        // Only adopt raw getPeers() keys when partyActivePeers is empty, and only expire peers when 0 live sockets remain.
+        if (liveSet.size > 0 && partyActivePeers.size === 0) {
+          for (const pid of liveSet) {
             partyActivePeers.add(pid);
             newlyAdded.push(pid);
             changed = true;
           }
-        }
-        for (const pid of Array.from(partyActivePeers)) {
-          if (!liveSet.has(pid)) {
+        } else if (liveSet.size === 0 && partyActivePeers.size > 0) {
+          for (const pid of Array.from(partyActivePeers)) {
             const info = partyPeerNames.get(pid);
-            const dupInLive = Boolean(liveSet.size > 0 && info && Array.from(liveSet).some(lid => {
-              const li = partyPeerNames.get(lid);
-              return (info.deviceId && li?.deviceId === info.deviceId) || (info.isHost && li?.isHost);
-            }));
-            if (dupInLive || (!info && liveSet.size > 0)) {
-              prunePartyPeer(pid);
-              changed = true;
-              continue;
-            }
             const lastSeenTs = info?.ts || 0;
             if (Date.now() - lastSeenTs > 10000) {
               startPeerDisconnectGrace(pid);
@@ -12592,10 +12616,15 @@ function applyRemotePartyState(state, manualForce = false) {
     return;
   }
 
+  if (!manualForce && !isExplicitSeek && Date.now() < partyLocalSeekUntil) {
+    return;
+  }
+
   const seekThreshold = isExplicitSeek ? PARTY_DRIFT_SEC : PARTY_HARD_SEEK_SEC;
   const willSeek = Boolean(Number.isFinite(video.duration) && drift > seekThreshold);
   if (willSeek) {
-    if (!manualForce && isMkvActivelySeeking()) {
+    const busyBuffering = isMkvActivelySeeking() || (!isExplicitSeek && (video.seeking || video.readyState < 3));
+    if (!manualForce && busyBuffering) {
       partyDeferredSeekState = state;
       return;
     }
@@ -12851,6 +12880,7 @@ async function leaveWatchParty(silent = false) {
   partyLeaving = true;
   if (partySeekBroadcastTimer) { clearTimeout(partySeekBroadcastTimer); partySeekBroadcastTimer = null; }
   partyDeferredSeekState = null;
+  partyLocalSeekUntil = 0;
   try {
   const leavingCode = partyCode;
   if (partyRoom) appendPartyLog("ROOM", `Leaving ${leavingCode} (silent=${silent} host=${partyIsHost})`);
@@ -13311,21 +13341,28 @@ video.addEventListener("pause", () => {
     }
   }
 });
+function flushDeferredPartySeek() {
+  if (!partyDeferredSeekState || !partyRoom || partyIsHost || partyLeaving) return;
+  if (isMkvActivelySeeking() || video.seeking || video.readyState < 3) return;
+  if (Date.now() < partyLocalSeekUntil) return;
+  const deferred = partyDeferredSeekState;
+  partyDeferredSeekState = null;
+  setTimeout(() => {
+    if (partyRoom && !partyIsHost && !partyLeaving && !isMkvActivelySeeking() && !video.seeking && video.readyState >= 3) {
+      applyRemotePartyState({ ...deferred, _receivedAt: Date.now() }, false);
+    }
+  }, 150);
+}
+video.addEventListener("canplay", flushDeferredPartySeek);
+video.addEventListener("playing", flushDeferredPartySeek);
 video.addEventListener("seeked", () => {
-  if (partyDeferredSeekState && partyRoom && !partyIsHost && !isMkvActivelySeeking()) {
-    const deferred = partyDeferredSeekState;
-    partyDeferredSeekState = null;
-    setTimeout(() => {
-      if (partyRoom && !partyIsHost && !isMkvActivelySeeking()) {
-        applyRemotePartyState({ ...deferred, _receivedAt: Date.now() }, false);
-      }
-    }, 120);
-  }
+  flushDeferredPartySeek();
   if (partyRoom && !partyApplyingRemote && Date.now() > partySuppressBroadcastUntil && (partyIsHost || partyAllowGuestControls)) {
     if (playerOverlay.classList.contains("is-playing") && !isMkvActivelySeeking()) {
       if (partySeekBroadcastTimer) clearTimeout(partySeekBroadcastTimer);
       partySeekBroadcastTimer = setTimeout(() => {
         partySeekBroadcastTimer = null;
+        partyLocalSeekUntil = 0;
         if (partyRoom && !partyLeaving && !partyApplyingRemote && playerOverlay.classList.contains("is-playing") && !isMkvActivelySeeking()) {
           broadcastPartyState(true, {
             pausedOverride: Boolean(video.paused),
@@ -13831,39 +13868,68 @@ async function syncFriendRooms() {
         }
       };
 
+      const seenDmIds = new Set();
       const handleDm = (data, peerId) => {
         if (!data || typeof data !== "object") return;
         if (data.deviceId && data.deviceId === getPartyDeviceId()) return;
         if (data.friendSelfId && data.friendSelfId === myFriendSelfId) return;
         if (data.ts && Math.abs(Date.now() - Number(data.ts)) > 30000) return;
+        const dmKey = String(data.id || `${data.type || ""}_${data.ts || 0}_${data.text || data.roomCode || ""}`);
+        if (seenDmIds.has(dmKey)) return;
+        seenDmIds.add(dmKey);
+        if (seenDmIds.size > 60) {
+          const firstKey = seenDmIds.values().next().value;
+          seenDmIds.delete(firstKey);
+        }
         const pid = String(peerId || data.senderId || "");
         if (pid) slot.verifiedPeers.add(pid);
         handleIncomingFriendDm(friend.secret, data);
       };
 
+      const processHelloState = val => {
+        if (!val || typeof val !== "object") return;
+        if (val.friendSelfId || val.peerId) {
+          handleHello(val, val.peerId || "");
+          return;
+        }
+        Object.values(val).forEach(entry => {
+          if (entry && typeof entry === "object") handleHello(entry, entry.peerId || "");
+        });
+      };
+
+      const processDmState = val => {
+        if (!val || typeof val !== "object") return;
+        if (val.type || val.text || val.roomCode) {
+          handleDm(val, val.senderId || "");
+          return;
+        }
+        Object.values(val).forEach(entry => {
+          if (entry && typeof entry === "object") handleDm(entry, entry.senderId || "");
+        });
+      };
+
       let sendHelloFn = null;
-      if (typeof room.makeAction === "function") {
-        const [sendHello, onHello] = room.makeAction("fhello");
-        sendHelloFn = (payload, targetPid) => {
-          try { if (targetPid) sendHello(payload, targetPid); else sendHello(payload); } catch (e) {}
+      if (typeof room.makeState === "function") {
+        const helloState = room.makeState("fhello", {});
+        helloState.onChange(processHelloState);
+        processHelloState(helloState.get?.());
+        sendHelloFn = payload => {
+          try {
+            const prev = helloState.get?.();
+            const base = (prev && typeof prev === "object" && !prev.friendSelfId && !prev.peerId) ? prev : {};
+            helloState.set({ ...base, [myFriendSelfId]: payload });
+          } catch (e) {}
         };
-        onHello(handleHello);
 
-        const [sendDm, onDm] = room.makeAction("dm");
-        slot.sendDm = (payload, targets) => {
-          try { if (targets) sendDm(payload, targets); else sendDm(payload); } catch (e) {}
+        const dmState = room.makeState("dm", {});
+        dmState.onChange(processDmState);
+        slot.sendDm = payload => {
+          try {
+            const prev = dmState.get?.();
+            const base = (prev && typeof prev === "object" && !prev.type && !prev.text && !prev.roomCode) ? prev : {};
+            dmState.set({ ...base, [myFriendSelfId]: payload });
+          } catch (e) {}
         };
-        onDm(handleDm);
-      } else if (typeof room.makeState === "function") {
-        const helloState = room.makeState("fhello", null);
-        helloState.onChange(d => { if (d) handleHello(d, d.peerId || ""); });
-        const curH = helloState.get?.();
-        if (curH) handleHello(curH, curH.peerId || "");
-        sendHelloFn = payload => { try { helloState.set(payload); } catch (e) {} };
-
-        const dmState = room.makeState("dm", null);
-        dmState.onChange(d => { if (d) handleDm(d, d.senderId || ""); });
-        slot.sendDm = payload => { try { dmState.set(payload); } catch (e) {} };
       }
 
       slot.sendHello = sendHelloFn;
