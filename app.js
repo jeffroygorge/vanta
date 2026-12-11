@@ -7,7 +7,7 @@ if (typeof Promise.withResolvers !== "function") {
   };
 }
 
-const APP_VERSION = "v0.4.16";
+const APP_VERSION = "v0.4.17";
 
 // --- Persistent Crash Log Ring Buffer (survives iOS Jetsam reloads) ---
 const CRASH_LOG_KEY = "vanta_crash_log";
@@ -165,9 +165,10 @@ function updateTelemetryTick() {
   telemetryTickCount++;
   if (telemetryTickCount % 5 === 0) {
     const engTag = s.mkv ? (s.mkv.engine === "libav" ? "LIBAV" : "MB") : "";
+    const pFlag = video.paused ? 1 : 0;
     const logLine = s.mkv
-      ? `[TELEM] t=${s.t}s rs=${s.rs} drop=${s.drop} buf=${s.bufStr} ahead=${s.aheadSec}s eng=${engTag} wasm=${s.mkv.wasmMB || 0}MB app=${s.mkv.appendedMB}MB rd=${s.mkv.readMB}MB ch=${s.mkv.chunks} last=${s.mkv.lastKB}KB evict=${s.mkv.evicts}(${s.mkv.evictSec}s) err=${s.mkv.evictErrs} upd=${s.mkv.sbUpd ? 1 : 0} flt=${s.mkv.inFlight}`
-      : `[TELEM] t=${s.t}s rs=${s.rs} drop=${s.drop} buf=${s.bufStr} ahead=${s.aheadSec}s native`;
+      ? `[TELEM] t=${s.t}s rs=${s.rs} p=${pFlag} drop=${s.drop} buf=${s.bufStr} ahead=${s.aheadSec}s eng=${engTag} wasm=${s.mkv.wasmMB || 0}MB app=${s.mkv.appendedMB}MB rd=${s.mkv.readMB}MB ch=${s.mkv.chunks} last=${s.mkv.lastKB}KB evict=${s.mkv.evicts}(${s.mkv.evictSec}s) err=${s.mkv.evictErrs} upd=${s.mkv.sbUpd ? 1 : 0} flt=${s.mkv.inFlight}`
+      : `[TELEM] t=${s.t}s rs=${s.rs} p=${pFlag} drop=${s.drop} buf=${s.bufStr} ahead=${s.aheadSec}s native`;
     appendCrashLog("SYS", [logLine]);
   }
 }
@@ -1342,58 +1343,6 @@ function getDownloadLocation() {
   return localStorage.getItem("vanta_dl_location") || "vanta";
 }
 
-function injectV0414Styles() {
-  if (document.getElementById("vanta-v0414-styles")) return;
-  const st = document.createElement("style");
-  st.id = "vanta-v0414-styles";
-  st.textContent = `
-    /* Top safe-area clearance so Search, Settings & toasts sit below iOS status-bar blur */
-    body {
-      padding-top: calc(78px + env(safe-area-inset-top));
-    }
-    .top-bar-wrap {
-      padding: calc(16px + env(safe-area-inset-top)) 14px 12px;
-      background: linear-gradient(180deg, rgba(16, 16, 32, 0.92) 0%, rgba(16, 16, 32, 0.52) 72%, rgba(16, 16, 32, 0) 100%);
-    }
-    .dl-toast {
-      top: calc(74px + env(safe-area-inset-top));
-    }
-    /* Force Landscape rotated sheets, toasts & party banners when player is open in portrait */
-    body.vanta-player-force-land .sheet-backdrop {
-      position: fixed;
-      top: 50%;
-      left: 50%;
-      width: 100vh;
-      width: 100dvh;
-      height: 100vw;
-      transform: translate(-50%, -50%) rotate(90deg);
-      transform-origin: center center;
-    }
-    body.vanta-player-force-land .sheet-backdrop .sheet {
-      max-height: 82vw;
-      padding-bottom: calc(20px + env(safe-area-inset-left));
-    }
-    body.vanta-player-force-land .mini-toast {
-      top: 50%;
-      left: auto;
-      right: calc(18px + env(safe-area-inset-top));
-      transform: translateY(-50%) rotate(90deg);
-      transform-origin: right center;
-      max-width: 78dvh;
-    }
-    body.vanta-player-force-land #friendActionBanner {
-      top: 50% !important;
-      left: auto !important;
-      right: calc(18px + env(safe-area-inset-top)) !important;
-      margin: 0 !important;
-      width: min(440px, 78dvh);
-      transform: translateY(-50%) rotate(90deg);
-      transform-origin: right center;
-    }
-  `;
-  document.head.appendChild(st);
-}
-
 function syncForceLandscapeBodyClass() {
   const playerOpen = Boolean(playerOverlay && !playerOverlay.classList.contains("hidden"));
   const forceLand = Boolean(playerOverlay && playerOverlay.classList.contains("force-landscape"));
@@ -1579,7 +1528,6 @@ async function init() {
     nav.style.bottom = "";
     void nav.offsetHeight;
   };
-  injectV0414Styles();
   window.addEventListener("resize", () => { syncForceLandscapeBodyClass(); updateSubtitlePositionForVideoBox(); repinBottomNav(); });
   window.addEventListener("orientationchange", () => setTimeout(() => { syncForceLandscapeBodyClass(); updateSubtitlePositionForVideoBox(); repinBottomNav(); }, 180));
   if (window.visualViewport) {
@@ -2366,6 +2314,8 @@ async function completeProfileActivation(profile, pin = "", key = masterAuthKey,
 
 function openStartupProfileScreen(profiles = cachedAccountProfiles, opts = {}) {
   if (!Array.isArray(profiles) || profiles.length <= 1) return;
+  let currentProfiles = profiles.slice();
+  let inPinView = false;
   const isInitialLogin = Boolean(opts.isInitialLogin);
   const authKeyForSwitch = opts.key || masterAuthKey;
   const displayEmail = opts.email || userEmail;
@@ -2373,11 +2323,33 @@ function openStartupProfileScreen(profiles = cachedAccountProfiles, opts = {}) {
   if (!overlay) {
     overlay = document.createElement("div");
     overlay.id = "profileStartupOverlay";
-    overlay.style.cssText = "position:fixed; inset:0; z-index:9999; background:radial-gradient(circle at 50% 18%, #1a1d36 0%, #0b0c16 68%); display:flex; flex-direction:column; align-items:center; justify-content:center; padding:max(28px, env(safe-area-inset-top)) 22px max(28px, env(safe-area-inset-bottom)); box-sizing:border-box; overflow-y:auto;";
+    overlay.style.cssText = "position:fixed; inset:0; z-index:9999; background:radial-gradient(circle at 50% 18%, #231e46 0%, #0b0c16 68%); display:flex; flex-direction:column; align-items:center; justify-content:center; padding:max(28px, env(safe-area-inset-top)) 22px max(28px, env(safe-area-inset-bottom)); box-sizing:border-box; overflow-y:auto;";
     document.body.appendChild(overlay);
   }
 
+  const refreshStartupProfilesLive = async () => {
+    if (isInitialLogin || !navigator.onLine || !authKeyForSwitch) return;
+    try {
+      const fresh = await getStremioProfiles(authKeyForSwitch);
+      if (!overlay || overlay.classList.contains("hidden")) return;
+      if (fresh.length <= 1) {
+        if (fresh.length === 1) saveActiveProfileState(fresh[0]);
+        markProfilePickedThisSession();
+        closeStartupProfileScreen();
+        updateAuthUI();
+        return;
+      }
+      const prevSig = currentProfiles.map(x => `${x.id}:${x.name}:${x.hasPin}`).join("|");
+      const nextSig = fresh.map(x => `${x.id}:${x.name}:${x.hasPin}`).join("|");
+      if (prevSig !== nextSig) {
+        currentProfiles = fresh;
+        if (!inPinView) renderGrid();
+      }
+    } catch (e) {}
+  };
+
   const renderGrid = () => {
+    inPinView = false;
     overlay.innerHTML = `
       <div style="width:100%; max-width:440px; text-align:center;">
         <div style="font-size:1.55rem; font-weight:800; letter-spacing:-0.02em; color:#fff; margin-bottom:6px;">Who's Watching?</div>
@@ -2394,7 +2366,7 @@ function openStartupProfileScreen(profiles = cachedAccountProfiles, opts = {}) {
       };
     }
     const grid = overlay.querySelector("#startupProfileGrid");
-    profiles.forEach((p, idx) => {
+    currentProfiles.forEach((p, idx) => {
       const isCurrent = !isInitialLogin && activeProfile?.id === p.id;
       const card = document.createElement("button");
       card.type = "button";
@@ -2424,6 +2396,7 @@ function openStartupProfileScreen(profiles = cachedAccountProfiles, opts = {}) {
           card.disabled = false;
           card.style.opacity = "1";
           showToast(err?.message || "Could not switch profile.", 3200);
+          refreshStartupProfilesLive();
         }
       };
       grid.appendChild(card);
@@ -2431,6 +2404,7 @@ function openStartupProfileScreen(profiles = cachedAccountProfiles, opts = {}) {
   };
 
   const renderStartupPin = (profile, idx) => {
+    inPinView = true;
     overlay.innerHTML = `
       <div style="width:100%; max-width:340px; text-align:center;">
         <div style="display:flex; justify-content:center; margin-bottom:14px;">${buildProfileAvatarHtml(profile, 76, idx, true)}</div>
@@ -2480,6 +2454,7 @@ function openStartupProfileScreen(profiles = cachedAccountProfiles, opts = {}) {
   renderGrid();
   overlay.classList.remove("hidden");
   syncBodyScrollLock();
+  refreshStartupProfilesLive();
 }
 
 function openProfilePickerSheet({ profiles = [], key = masterAuthKey, isInitialLogin = false } = {}) {
@@ -3234,7 +3209,18 @@ async function syncAccount() {
           saveActiveProfileState(profiles.find(p => p.isMaster) || profiles[0]);
         } else if (profiles.length > 0 && activeProfile) {
           const fresh = profiles.find(p => p.id === activeProfile.id);
-          if (fresh) saveActiveProfileState(fresh);
+          if (fresh) {
+            saveActiveProfileState(fresh);
+          } else {
+            const masterProf = profiles.find(p => p.isMaster) || profiles[0];
+            if (masterProf) {
+              authKey = masterAuthKey;
+              localStorage.setItem("stremio_authKey", authKey);
+              saveActiveProfileState(masterProf);
+              loadProfilePrefsIntoActive(masterProf.id);
+              showToast(`Previous profile was deleted — switched to ${masterProf.name}`, 3200);
+            }
+          }
         }
         updateAuthUI();
       }).catch(() => {});

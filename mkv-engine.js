@@ -1,4 +1,4 @@
-// mkv-engine.js (v0.4.14 — 4K Quota Backoff & iOS Background-Resume Decoder Recovery)
+// mkv-engine.js (v0.4.17 — Synchronous Post-Seek Resume Intent & iOS Background Recovery)
 
 const MEDIABUNNY_URLS = [
   new URL("./mediabunny/mediabunny.min.mjs", import.meta.url).href,
@@ -1224,6 +1224,7 @@ async function createMediabunnyMkvPlayer(videoEl, opts, byteSource, abortCtrl) {
   let hiddenAtMs = 0;
   let needsBgResumeCheck = false;
   let bgResumeTimer = null;
+  let seekResumeIntent = null;
 
   const resetFrameFreezeWatch = () => {
     lastFrameCheckVideoT = -1;
@@ -1933,14 +1934,15 @@ async function createMediabunnyMkvPlayer(videoEl, opts, byteSource, abortCtrl) {
     })();
   };
 
-  const resetBufferAndSeek = async (targetSec, expectedSeekGen = null) => {
+  const resetBufferAndSeek = async (targetSec, expectedSeekGen = null, resumeOverride = null) => {
     const isStale = () => stopped || !isMsUsable() || (expectedSeekGen !== null && expectedSeekGen !== seekGen);
+    const shouldResume = typeof resumeOverride === "boolean" ? resumeOverride : !videoEl.paused;
     lastEvictCutoff = 0;
     resetFrameFreezeWatch();
     await waitUpdating();
     if (isStale()) return;
 
-    const wasPaused = videoEl.paused;
+    const wasPaused = !shouldResume;
     try { sourceBuffer.abort(); } catch {}
 
     await openRemuxSession(targetSec);
@@ -2038,6 +2040,11 @@ async function createMediabunnyMkvPlayer(videoEl, opts, byteSource, abortCtrl) {
       return;
     }
 
+    // Capture pre-seek play/pause intent synchronously before debounce or MediaSource remount resets videoEl.paused
+    if (!seeking || seekResumeIntent === null) {
+      seekResumeIntent = !videoEl.paused;
+    }
+    const intendedResume = seekResumeIntent;
     const myGen = ++seekGen;
     seeking = true;
     byteSource.setPrefetchPaused(true);
@@ -2052,7 +2059,7 @@ async function createMediabunnyMkvPlayer(videoEl, opts, byteSource, abortCtrl) {
           await Promise.allSettled([pumpPromise, prevSeek]);
           if (stopped || myGen !== seekGen || !isMsUsable()) return;
           const tSeek = performance.now();
-          await resetBufferAndSeek(finalTarget, myGen);
+          await resetBufferAndSeek(finalTarget, myGen, intendedResume);
           if (stopped || myGen !== seekGen) return;
           console.log(`[MKV:MB] Seeked to ${finalTarget.toFixed(1)}s (key=${sessionBaseTs.toFixed(2)}s) in ${Math.round(performance.now() - tSeek)}ms | buffered=${formatBuffered()}`);
         } catch (e) {
@@ -2064,6 +2071,7 @@ async function createMediabunnyMkvPlayer(videoEl, opts, byteSource, abortCtrl) {
           if (myGen === seekGen) {
             byteSource.setPrefetchPaused(false);
             seeking = false;
+            seekResumeIntent = null;
             if (!stopped && output && isMsOpen()) pump();
           }
         }
@@ -2074,6 +2082,7 @@ async function createMediabunnyMkvPlayer(videoEl, opts, byteSource, abortCtrl) {
   const recoverFromNetworkDrop = async () => {
     if (recoveringPump || stopped || seeking || !isMsUsable()) return;
     if (!byteSource.file && typeof navigator !== "undefined" && navigator.onLine === false) return;
+    const shouldResume = !videoEl.paused;
     recoveringPump = true;
     pumpNeedsRecovery = false;
     if (seekDebounceTimer) { clearTimeout(seekDebounceTimer); seekDebounceTimer = null; }
@@ -2085,7 +2094,7 @@ async function createMediabunnyMkvPlayer(videoEl, opts, byteSource, abortCtrl) {
       if (stopped || myGen !== seekGen || !isMsUsable()) return;
       const resumeAt = Math.max(0, videoEl.currentTime || 0);
       console.log(`[MKV:MB] Auto-recovering remux session at ${resumeAt.toFixed(1)}s after network drop...`);
-      await resetBufferAndSeek(resumeAt, myGen);
+      await resetBufferAndSeek(resumeAt, myGen, shouldResume);
       if (stopped || myGen !== seekGen) return;
       if (!videoEl.paused) videoEl.play().catch(() => {});
     } catch (e) {
@@ -2248,6 +2257,7 @@ async function createMediabunnyMkvPlayer(videoEl, opts, byteSource, abortCtrl) {
     stopped = true;
     pumping = false;
     seeking = false;
+    seekResumeIntent = null;
     abortCtrl.signal.removeEventListener("abort", onExternalAbortMb);
     try { abortCtrl.abort(); } catch {}
     byteSource.clearCache();
@@ -2519,7 +2529,7 @@ async function createMediabunnyMkvPlayer(videoEl, opts, byteSource, abortCtrl) {
             videoEl.currentTime = Math.max(bStart, Math.min(bEnd, resumeAt));
           }
         } else {
-          await resetBufferAndSeek(resumeAt, myGen);
+          await resetBufferAndSeek(resumeAt, myGen, !wasPaused);
         }
         if (stopped || myGen !== seekGen) return false;
 

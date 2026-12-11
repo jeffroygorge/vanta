@@ -1,7 +1,7 @@
 :root {
-  --bg-top: #16142a;
-  --bg-mid: #0d0e1a;
-  --bg-bottom: #06070b;
+  --bg-top: #231e46;
+  --bg-mid: #101124;
+  --bg-bottom: #06070c;
   --surface: rgba(24, 26, 40, 0.82);
   --surface-solid: #141624;
   --pill: rgba(34, 37, 56, 0.78);
@@ -34,7 +34,7 @@ body {
   min-height: 100dvh;
   background: var(--bg-bottom);
   color: var(--text);
-  padding-top: calc(74px + env(safe-area-inset-top));
+  padding-top: calc(78px + env(safe-area-inset-top));
   padding-bottom: calc(104px + env(safe-area-inset-bottom));
   overflow-x: clip;
   -webkit-font-smoothing: antialiased;
@@ -48,7 +48,9 @@ body::before {
   inset: 0;
   z-index: -1;
   pointer-events: none;
-  background: linear-gradient(180deg, var(--bg-top) 0%, var(--bg-mid) 42%, var(--bg-bottom) 100%);
+  background:
+    radial-gradient(ellipse 110% 52% at 50% -4%, rgba(99, 102, 241, 0.22) 0%, rgba(124, 58, 237, 0.08) 42%, rgba(6, 7, 12, 0) 74%),
+    linear-gradient(180deg, var(--bg-top) 0%, var(--bg-mid) 45%, var(--bg-bottom) 100%);
 }
 input, textarea, select {
   user-select: text;
@@ -84,8 +86,8 @@ select optgroup {
   left: 0;
   right: 0;
   z-index: 60;
-  padding: calc(12px + env(safe-area-inset-top)) 14px 20px;
-  background: linear-gradient(180deg, rgba(22, 20, 42, 0.96) 0%, rgba(16, 16, 32, 0.72) 64%, rgba(16, 16, 32, 0) 100%);
+  padding: calc(16px + env(safe-area-inset-top)) 14px 12px;
+  background: linear-gradient(180deg, rgba(31, 26, 62, 0.94) 0%, rgba(18, 18, 38, 0.56) 72%, rgba(16, 16, 32, 0) 100%);
   display: flex;
   align-items: center;
   gap: 10px;
@@ -2317,7 +2319,7 @@ body.overlay-open {
 /* Active Download / Info Toast */
 .dl-toast {
   position: fixed;
-  top: calc(16px + env(safe-area-inset-top));
+  top: calc(74px + env(safe-area-inset-top));
   left: 16px;
   right: 16px;
   z-index: 140;
@@ -2843,4 +2845,37 @@ video.zoom-cinema { object-fit: cover; transform: scale(1.22); }
   .detail-body {
     max-width: 820px;
   }
+}
+
+/* Force Landscape rotated sheets, toasts & party banners when player is open in portrait */
+body.vanta-player-force-land .sheet-backdrop {
+  position: fixed;
+  top: 50%;
+  left: 50%;
+  width: 100vh;
+  width: 100dvh;
+  height: 100vw;
+  transform: translate(-50%, -50%) rotate(90deg);
+  transform-origin: center center;
+}
+body.vanta-player-force-land .sheet-backdrop .sheet {
+  max-height: 82vw;
+  padding-bottom: calc(20px + env(safe-area-inset-left));
+}
+body.vanta-player-force-land .mini-toast {
+  top: 50%;
+  left: auto;
+  right: calc(18px + env(safe-area-inset-top));
+  transform: translateY(-50%) rotate(90deg);
+  transform-origin: right center;
+  max-width: 78dvh;
+}
+body.vanta-player-force-land #friendActionBanner {
+  top: 50% !important;
+  left: auto !important;
+  right: calc(18px + env(safe-area-inset-top)) !important;
+  margin: 0 !important;
+  width: min(440px, 78dvh);
+  transform: translateY(-50%) rotate(90deg);
+  transform-origin: right center;
 }
