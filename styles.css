@@ -2969,3 +2969,67 @@ body.vanta-player-force-land #friendActionBanner {
     transition: none !important;
   }
 }
+
+/* v0.4.19 Startup Picker Rotation Hide, Avatar Center-Stage Glow & Home Row Cascade */
+body.startup-picker-open > :not(#profileStartupOverlay) {
+  visibility: hidden !important;
+}
+#profileStartupOverlay.is-closing.is-staging {
+  opacity: 0;
+  transform: scale(1.12);
+  transition: opacity 0.26s cubic-bezier(0.22, 1, 0.36, 1), transform 0.26s cubic-bezier(0.22, 1, 0.36, 1);
+}
+@keyframes vantaStageIn {
+  from { opacity: 0; transform: scale(0.84); }
+  to { opacity: 1; transform: scale(1); }
+}
+@keyframes vantaHaloPulse {
+  0%, 100% { transform: scale(1); opacity: 0.62; }
+  50% { transform: scale(1.12); opacity: 0.92; }
+}
+@keyframes vantaHomeCascade {
+  from { opacity: 0; transform: translate3d(0, 14px, 0); }
+  to { opacity: 1; transform: translate3d(0, 0, 0); }
+}
+.startup-stage-wrap {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  text-align: center;
+  animation: vantaStageIn 0.22s cubic-bezier(0.22, 1, 0.36, 1) both;
+}
+.startup-stage-avatar-ring {
+  position: relative;
+  padding: 5px;
+  border-radius: 50%;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+}
+.startup-stage-avatar-ring::before {
+  content: "";
+  position: absolute;
+  inset: -14px;
+  border-radius: 50%;
+  background: radial-gradient(circle, var(--stage-color, #6366f1) 0%, transparent 68%);
+  opacity: 0.55;
+  filter: blur(12px);
+  pointer-events: none;
+  animation: vantaHaloPulse 1.5s ease-in-out infinite;
+}
+.startup-stage-avatar-ring > div {
+  position: relative;
+  z-index: 1;
+}
+.home-row-cascade {
+  animation: vantaHomeCascade 0.32s cubic-bezier(0.22, 1, 0.36, 1) both;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .startup-stage-wrap,
+  .startup-stage-avatar-ring::before,
+  .home-row-cascade {
+    animation: none !important;
+  }
+}

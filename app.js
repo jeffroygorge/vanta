@@ -7,7 +7,7 @@ if (typeof Promise.withResolvers !== "function") {
   };
 }
 
-const APP_VERSION = "v0.4.18";
+const APP_VERSION = "v0.4.19";
 
 // --- Persistent Crash Log Ring Buffer (survives iOS Jetsam reloads) ---
 const CRASH_LOG_KEY = "vanta_crash_log";
@@ -1535,7 +1535,8 @@ async function init() {
   }
   let lockedSelectScrollY = null;
   let lockedSelectAt = 0;
-  const isScrollLockedControl = el => Boolean(el && (el.tagName === "SELECT" || el.id === "globalSearch"));
+  let searchPreFocusScrollY = null;
+  const isScrollLockedControl = el => Boolean(el && el.tagName === "SELECT");
   const restoreSelectScroll = () => {
     if (lockedSelectScrollY === null) return;
     const y = lockedSelectScrollY;
@@ -1551,12 +1552,23 @@ async function init() {
   document.addEventListener("pointerdown", captureSelectScroll, { capture: true, passive: true });
   document.addEventListener("touchstart", captureSelectScroll, { capture: true, passive: true });
   document.addEventListener("focusin", e => {
+    if (e.target && e.target.id === "globalSearch") {
+      const searchHidden = document.getElementById("searchView")?.classList.contains("hidden");
+      const curY = window.scrollY || document.documentElement.scrollTop || 0;
+      if (searchHidden && curY > 4) {
+        searchPreFocusScrollY = curY;
+        try { window.scrollTo({ top: 0, behavior: "instant" }); }
+        catch (err) { window.scrollTo(0, 0); }
+      } else {
+        searchPreFocusScrollY = null;
+      }
+      return;
+    }
     if (isScrollLockedControl(e.target) && lockedSelectScrollY !== null && (Date.now() - lockedSelectAt) < 800) {
       restoreSelectScroll();
       requestAnimationFrame(restoreSelectScroll);
       setTimeout(restoreSelectScroll, 50);
       setTimeout(restoreSelectScroll, 150);
-      if (e.target.id === "globalSearch") setTimeout(restoreSelectScroll, 300);
     }
   });
   document.addEventListener("change", e => {
@@ -1570,13 +1582,20 @@ async function init() {
         setTimeout(repinBottomNav, 60);
         return;
       }
-      const wasLockedCtrl = isScrollLockedControl(e.target);
-      const searchActive = e.target.id === "globalSearch" && !document.getElementById("searchView")?.classList.contains("hidden");
-      if (searchActive) {
-        lockedSelectScrollY = null;
-        setTimeout(repinBottomNav, 60);
+      if (e.target.id === "globalSearch") {
+        const searchActive = !document.getElementById("searchView")?.classList.contains("hidden");
+        const restoreY = (!searchActive && searchPreFocusScrollY !== null) ? searchPreFocusScrollY : null;
+        searchPreFocusScrollY = null;
+        setTimeout(() => {
+          if (restoreY !== null) {
+            try { window.scrollTo({ top: restoreY, behavior: "instant" }); }
+            catch (err) { window.scrollTo(0, restoreY); }
+          }
+          repinBottomNav();
+        }, 80);
         return;
       }
+      const wasLockedCtrl = isScrollLockedControl(e.target);
       const targetY = (wasLockedCtrl && lockedSelectScrollY !== null) ? lockedSelectScrollY : window.scrollY;
       if (wasLockedCtrl) lockedSelectScrollY = null;
       setTimeout(() => {
@@ -2280,8 +2299,29 @@ function resetStateForProfileSwitch() {
   if (activeTab === "library") renderLibraryTab();
 }
 
-function closeStartupProfileScreen() {
+function triggerHomeRowCascade() {
+  if (activeTab !== "home") return;
+  const targets = [];
+  const cw = document.getElementById("cwSection");
+  if (cw && !cw.classList.contains("hidden")) targets.push(cw);
+  const rows = document.querySelectorAll("#homeCatalogRows > section.section");
+  for (let i = 0; i < Math.min(4, rows.length); i++) targets.push(rows[i]);
+  targets.forEach((sec, idx) => {
+    sec.classList.remove("home-row-cascade");
+    sec.style.animationDelay = `${idx * 45}ms`;
+    void sec.offsetWidth;
+    sec.classList.add("home-row-cascade");
+    clearTimeout(sec._cascadeTimer);
+    sec._cascadeTimer = setTimeout(() => {
+      sec.classList.remove("home-row-cascade");
+      sec.style.animationDelay = "";
+    }, 520 + idx * 45);
+  });
+}
+
+function closeStartupProfileScreen(withHomeCascade = true) {
   const el = document.getElementById("profileStartupOverlay");
+  document.body.classList.remove("startup-picker-open");
   if (!el || el.classList.contains("hidden")) return;
   if (document.activeElement && el.contains(document.activeElement)) {
     try { document.activeElement.blur(); } catch (e) {}
@@ -2289,6 +2329,7 @@ function closeStartupProfileScreen() {
   clearTimeout(el._closeTimer);
   el.classList.remove("is-visible");
   el.classList.add("is-closing");
+  if (withHomeCascade) triggerHomeRowCascade();
   const resetTop = () => {
     try { window.scrollTo({ top: 0, behavior: "instant" }); }
     catch (e) { window.scrollTo(0, 0); }
@@ -2298,9 +2339,9 @@ function closeStartupProfileScreen() {
   setTimeout(resetTop, 220);
   el._closeTimer = setTimeout(() => {
     el.classList.add("hidden");
-    el.classList.remove("is-closing");
+    el.classList.remove("is-closing", "is-staging");
     syncBodyScrollLock();
-  }, 240);
+  }, 260);
 }
 
 async function completeProfileActivation(profile, pin = "", key = masterAuthKey, isInitialLogin = false, errEl = null, pendingEmail = "") {
@@ -2368,8 +2409,26 @@ function openStartupProfileScreen(profiles = cachedAccountProfiles, opts = {}) {
     } catch (e) {}
   };
 
+  const showStartupProfileStage = (profile, idx = 0, subLabel = "") => {
+    inPinView = true;
+    const color = getProfileColor(profile?.id, idx);
+    overlay.classList.add("is-staging");
+    overlay.style.background = `radial-gradient(circle at 50% 42%, ${color}33 0%, #15142c 44%, #0b0c16 78%)`;
+    overlay.innerHTML = `
+      <div class="startup-stage-wrap">
+        <div class="startup-stage-avatar-ring" style="--stage-color:${color}; border:2px solid ${color}88;">
+          ${buildProfileAvatarHtml(profile, 92, idx, false)}
+        </div>
+        <div style="margin-top:16px; font-size:1.18rem; font-weight:700; color:#fff;">${escHtml(profile?.name || "Profile")}</div>
+        ${subLabel ? `<div style="margin-top:5px; font-size:0.8rem; color:var(--muted);">${escHtml(subLabel)}</div>` : ""}
+      </div>
+    `;
+  };
+
   const renderGrid = () => {
     inPinView = false;
+    overlay.classList.remove("is-staging");
+    overlay.style.background = "radial-gradient(circle at 50% 18%, #231e46 0%, #0b0c16 68%)";
     overlay.innerHTML = `
       <div style="width:100%; max-width:440px; text-align:center;">
         <div style="font-size:1.55rem; font-weight:800; letter-spacing:-0.02em; color:#fff; margin-bottom:6px;">Who's Watching?</div>
@@ -2380,7 +2439,7 @@ function openStartupProfileScreen(profiles = cachedAccountProfiles, opts = {}) {
     `;
     if (isInitialLogin) {
       overlay.querySelector("#startupCancelLoginBtn").onclick = () => {
-        closeStartupProfileScreen();
+        closeStartupProfileScreen(false);
         const btn = document.getElementById("authActionBtn");
         if (btn) btn.textContent = "Sign In & Sync";
       };
@@ -2406,16 +2465,15 @@ function openStartupProfileScreen(profiles = cachedAccountProfiles, opts = {}) {
         }
         if (isCurrent) {
           markProfilePickedThisSession();
-          closeStartupProfileScreen();
+          showStartupProfileStage(p, idx, "");
+          setTimeout(() => closeStartupProfileScreen(true), 230);
           return;
         }
-        card.disabled = true;
-        card.style.opacity = "0.65";
+        showStartupProfileStage(p, idx, "Switching profile...");
         try {
           await completeProfileActivation(p, "", authKeyForSwitch, isInitialLogin, null, displayEmail);
         } catch (err) {
-          card.disabled = false;
-          card.style.opacity = "1";
+          renderGrid();
           showToast(err?.message || "Could not switch profile.", 3200);
           refreshStartupProfilesLive();
         }
@@ -2454,15 +2512,16 @@ function openStartupProfileScreen(profiles = cachedAccountProfiles, opts = {}) {
         if (!isInitialLogin && activeProfile?.id === profile.id) {
           await switchStremioProfile(profile.id, pinVal, authKeyForSwitch);
           markProfilePickedThisSession();
-          closeStartupProfileScreen();
+          showStartupProfileStage(profile, idx, "");
+          setTimeout(() => closeStartupProfileScreen(true), 230);
           return;
         }
+        showStartupProfileStage(profile, idx, "Switching profile...");
         await completeProfileActivation(profile, pinVal, authKeyForSwitch, isInitialLogin, errEl, displayEmail);
       } catch (err) {
-        errEl.textContent = err?.message || "Invalid PIN.";
-        submitBtn.disabled = false;
-        submitBtn.textContent = "Unlock";
-        if (pinInput) { pinInput.value = ""; pinInput.focus(); }
+        renderStartupPin(profile, idx);
+        const newErr = document.getElementById("startupPinErr");
+        if (newErr) newErr.textContent = err?.message || "Invalid PIN.";
       }
     };
 
@@ -2474,7 +2533,8 @@ function openStartupProfileScreen(profiles = cachedAccountProfiles, opts = {}) {
 
   renderGrid();
   clearTimeout(overlay._closeTimer);
-  overlay.classList.remove("hidden", "is-closing", "is-visible");
+  overlay.classList.remove("hidden", "is-closing", "is-visible", "is-staging");
+  document.body.classList.add("startup-picker-open");
   void overlay.offsetWidth;
   overlay.classList.add("is-visible");
   syncBodyScrollLock();
@@ -3564,10 +3624,16 @@ let seeAllState = null;
 function getPosterGridCols(gridEl) {
   if (gridEl) {
     try {
-      const tpl = getComputedStyle(gridEl).gridTemplateColumns || "";
+      const tpl = (getComputedStyle(gridEl).gridTemplateColumns || "").trim();
       if (tpl && tpl !== "none") {
-        const count = tpl.trim().split(/\s+/).filter(Boolean).length;
-        if (count >= 2 && count <= 10) return count;
+        const rep = tpl.match(/^repeat\(\s*(\d+)\s*,/i);
+        if (rep) {
+          const n = Number(rep[1]);
+          if (n >= 2 && n <= 10) return n;
+        } else {
+          const count = tpl.split(/\s+/).filter(Boolean).length;
+          if (count >= 2 && count <= 10) return count;
+        }
       }
     } catch (e) {}
   }
@@ -3577,9 +3643,13 @@ function getPosterGridCols(gridEl) {
 
 function openSeeAll(title, metas, fallbackType, catalogDef = null) {
   document.getElementById("seeAllTitle").textContent = title;
+  const view = document.getElementById("seeAllView");
   const grid = document.getElementById("seeAllGrid");
   const wrap = document.getElementById("seeAllLoadMoreWrap");
   const btn = document.getElementById("seeAllLoadMoreBtn");
+  clearTimeout(view._closeTimer);
+  view.style.transform = "";
+  view.classList.remove("hidden", "is-dragging");
   grid.innerHTML = "";
   const seenIds = new Set();
   const validItems = [];
@@ -3607,10 +3677,6 @@ function openSeeAll(title, metas, fallbackType, catalogDef = null) {
   };
   if (wrap) wrap.classList.toggle("hidden", !canLoadMore);
   if (btn) { btn.disabled = false; btn.textContent = "Load More"; }
-  const view = document.getElementById("seeAllView");
-  clearTimeout(view._closeTimer);
-  view.style.transform = "";
-  view.classList.remove("hidden", "is-dragging");
   view.scrollTop = 0;
   void view.offsetWidth;
   view.classList.add("is-open");
@@ -6322,6 +6388,17 @@ function rankStreams(streams, isLive = false, preferredSig = null, mediaType = "
 
 // --- Bottom Sheet Helpers ---
 let sheetBackAction = null;
+let sheetOpenedFromPlayerMenu = false;
+function resolvePlayerMenuBackOpts(opts = null) {
+  if (opts && typeof opts === "object" && "fromPlayerMenu" in opts) {
+    sheetOpenedFromPlayerMenu = Boolean(opts.fromPlayerMenu);
+  } else if (document.getElementById("bottomSheet")?.classList.contains("hidden")) {
+    sheetOpenedFromPlayerMenu = false;
+  }
+  return (sheetOpenedFromPlayerMenu && !playerOverlay.classList.contains("hidden"))
+    ? { backLabel: "Back", onBack: openUnifiedPlayerMenu }
+    : {};
+}
 function openSheet(title, html, opts = {}) {
   document.getElementById("sheetTitle").textContent = title;
   document.getElementById("sheetBody").innerHTML = html;
@@ -6382,6 +6459,7 @@ async function destroyDownloadPreview() {
 
 function closeSheet() {
   sheetBackAction = null;
+  sheetOpenedFromPlayerMenu = false;
   activeFriendChatSecret = "";
   destroyDownloadPreview();
   const backdrop = document.getElementById("bottomSheet");
@@ -9997,6 +10075,7 @@ function skipToNextStream() {
 // --- Unified Player Menu ---
 function openUnifiedPlayerMenu() {
   clearTimeout(hudTimer);
+  sheetOpenedFromPlayerMenu = false;
   const body = document.getElementById("sheetBody");
   openSheet("Player Menu", "");
   body.innerHTML = "";
@@ -10056,11 +10135,11 @@ function openUnifiedPlayerMenu() {
   addSection("Playback");
   const mkvTracks = activeMkvPlayer?.getAudioTracks ? activeMkvPlayer.getAudioTracks() : [];
   const trackCount = mkvTracks.length > 0 ? mkvTracks.length : (video.audioTracks ? video.audioTracks.length : 0);
-  addItem(ICONS.audio, "Audio Language", trackCount > 1 ? `${trackCount} tracks` : "Default", openAudioSheet);
-  addItem(ICONS.subs, "Subtitles", activeSubLabel, openSubtitlesSheet);
+  addItem(ICONS.audio, "Audio Language", trackCount > 1 ? `${trackCount} tracks` : "Default", () => openAudioSheet({ fromPlayerMenu: true }));
+  addItem(ICONS.subs, "Subtitles", activeSubLabel, () => openSubtitlesSheet({ fromPlayerMenu: true }));
 
-  // Inline speed chips (replaces extra sub-sheet; hidden for locked party guests)
-  if (!playContext?.isLive && !isPartyGuestLocked()) {
+  // Inline speed chips (locked to 1x during Watch Party for both host and guests)
+  if (!playContext?.isLive && !partyRoom) {
     const speeds = [0.75, 1, 1.25, 1.5, 1.75, 2];
     const curRate = Number(video.playbackRate || 1);
     const speedBox = document.createElement("div");
@@ -10092,12 +10171,12 @@ function openUnifiedPlayerMenu() {
     body.appendChild(speedBox);
   }
 
-  addItem(ICONS.party, "Watch Party", partyRoom ? `${partyCode} • ${partyPeerCount > 0 ? (partyPeerCount + 1) + " watching" : "Waiting"}` : "Off", openWatchPartySheet);
+  addItem(ICONS.party, "Watch Party", partyRoom ? `${partyCode} • ${partyPeerCount > 0 ? (partyPeerCount + 1) + " watching" : "Waiting"}` : "Off", () => openWatchPartySheet({ fromPlayerMenu: true }));
 
   // Section 2: Stream & Actions
   if (!playContext?.isOffline) {
     addSection("Stream & Actions");
-    addItem(ICONS.streams, "Show Streams", `${allFoundStreams.length} found`, openShowStreamsSheet);
+    addItem(ICONS.streams, "Show Streams", `${allFoundStreams.length} found`, () => openShowStreamsSheet({ fromPlayerMenu: true }));
 
     if (!playContext?.isLive && currentPlayingStream) {
       const dlLoc = getDownloadLocation();
@@ -10150,10 +10229,10 @@ function openPlaybackSpeedSheet() {
   });
 }
 
-function openShowStreamsSheet() {
+function openShowStreamsSheet(opts = null) {
   const body = document.getElementById("sheetBody");
   const titleEl = document.getElementById("sheetTitle");
-  openSheet(`Available Streams (${allFoundStreams.length})`, "");
+  openSheet(`Available Streams (${allFoundStreams.length})`, "", resolvePlayerMenuBackOpts(opts));
   body.innerHTML = "";
 
   if (!allFoundStreams.length) {
@@ -10393,9 +10472,9 @@ function openInExternalPlayer(url) {
 }
 
 // --- Embedded Audio Tracks (MP4/HLS Native + MKV WASM) ---
-function openAudioSheet() {
+function openAudioSheet(opts = null) {
   const body = document.getElementById("sheetBody");
-  openSheet("Audio Tracks", "");
+  openSheet("Audio Tracks", "", resolvePlayerMenuBackOpts(opts));
   body.innerHTML = "";
 
   const mkvTracks = activeMkvPlayer?.getAudioTracks ? activeMkvPlayer.getAudioTracks() : [];
@@ -10840,9 +10919,9 @@ function applyOfflineSubtitle(sub, silent = false) {
   if (!silent) showToast(`Loaded offline ${activeSubLabel} subtitles`);
 }
 
-function openSubtitlesSheet() {
+function openSubtitlesSheet(opts = null) {
   const body = document.getElementById("sheetBody");
-  openSheet("Subtitles", "");
+  openSheet("Subtitles", "", resolvePlayerMenuBackOpts(opts));
   body.innerHTML = "";
 
   if (parsedSubCues.length > 0) {
@@ -12735,6 +12814,10 @@ async function joinWatchParty(code, asHost = false, opts = {}) {
 
   try {
     const { joinRoom } = await loadTrystero();
+    if (video && video.playbackRate !== 1) {
+      video.playbackRate = 1;
+      updateMediaSessionPosition();
+    }
     partyRoom = joinRoom({ appId: PARTY_APP_ID, identity: "none" }, cleanCode);
     partyCode = cleanCode;
     partyIsHost = isReconnect && saved ? saved.isHost : asHost;
@@ -13023,10 +13106,10 @@ async function shareWatchPartyInvite() {
   showToast(`Room code: ${partyCode}`, 3600);
 }
 
-function openWatchPartySheet() {
+function openWatchPartySheet(opts = null) {
   clearTimeout(hudTimer);
   const body = document.getElementById("sheetBody");
-  openSheet("Watch Party", "");
+  openSheet("Watch Party", "", resolvePlayerMenuBackOpts(opts));
   body.innerHTML = "";
   renderPendingFriendRequestsInSheet(body);
 
