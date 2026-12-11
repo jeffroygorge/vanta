@@ -7,7 +7,7 @@ if (typeof Promise.withResolvers !== "function") {
   };
 }
 
-const APP_VERSION = "v0.4.20";
+const APP_VERSION = "v0.4.21";
 
 // --- Persistent Crash Log Ring Buffer (survives iOS Jetsam reloads) ---
 const CRASH_LOG_KEY = "vanta_crash_log";
@@ -7341,7 +7341,7 @@ async function fetchChunkWithRetry(url, start, end, signal, maxAttempts = 3) {
       }
       lastErr = new Error("HTTP " + res.status);
       lastErr.httpStatus = res.status;
-      if (res.status === 403 || res.status === 404 || res.status === 410) break;
+      if (res.status === 400 || res.status === 401 || res.status === 403 || res.status === 404 || res.status === 410) break;
     } catch (e) {
       if (e && e.name === "AbortError") throw e;
       lastErr = e;
@@ -7448,7 +7448,7 @@ function downloadInOpfsWorker(url, fileName, total, onProgress, signal, opts = {
             const curStart = received;
             try {
               const res = await fetchWithFallback(url, proxyUrl, curStart, rangeEnd, abortCtrl.signal);
-              if (res.status === 403 || res.status === 404 || res.status === 410) {
+              if (res.status === 400 || res.status === 401 || res.status === 403 || res.status === 404 || res.status === 410) {
                 httpStatus = res.status;
                 lastErr = new Error("HTTP " + res.status);
                 break;
@@ -8073,13 +8073,14 @@ async function startInAppDownload(url, videoId, title, poster, fallbackSizeText,
       }
 
       // Step 2: Verify Range support & size on the resolved URL (with immediate per-probe abort)
+      const isExpiredStatus = st => st === 400 || st === 401 || st === 403 || st === 404 || st === 410;
       let probe = await probeDownloadOnce(downloadUrl, { method: "GET", range: "bytes=0-0" });
-      if ((probe.status === 403 || probe.status === 404 || probe.status === 410) && originalSourceUrl && originalSourceUrl !== downloadUrl) {
+      if (isExpiredStatus(probe.status) && originalSourceUrl && originalSourceUrl !== downloadUrl) {
         console.log(`[DL] Cached CDN URL returned ${probe.status}; re-resolving from original stream URL...`);
         downloadUrl = originalSourceUrl;
         probe = await probeDownloadOnce(downloadUrl, { method: "GET", range: "bytes=0-0" });
       }
-      if (probe.status === 403 || probe.status === 404 || probe.status === 410) {
+      if (isExpiredStatus(probe.status)) {
         throw makeExpiredErr(probe.status);
       }
 
@@ -8090,7 +8091,7 @@ async function startInAppDownload(url, videoId, title, poster, fallbackSizeText,
         if (probe.status === 200) {
           console.log("[DL] Redirected to final CDN URL (aborted 200); re-probing with Range...");
           probe = await probeDownloadOnce(downloadUrl, { method: "GET", range: "bytes=0-0" });
-          if (probe.status === 403 || probe.status === 404 || probe.status === 410) {
+          if (isExpiredStatus(probe.status)) {
             throw makeExpiredErr(probe.status);
           }
         }
@@ -8125,7 +8126,7 @@ async function startInAppDownload(url, videoId, title, poster, fallbackSizeText,
         }
       }
     } catch (probeErr) {
-      if (probeErr && ((probeErr.name === "AbortError" && controller.signal.aborted) || probeErr.httpStatus === 403 || probeErr.httpStatus === 404 || probeErr.httpStatus === 410)) throw probeErr;
+      if (probeErr && ((probeErr.name === "AbortError" && controller.signal.aborted) || probeErr.httpStatus === 400 || probeErr.httpStatus === 401 || probeErr.httpStatus === 403 || probeErr.httpStatus === 404 || probeErr.httpStatus === 410)) throw probeErr;
     }
 
     if (total > 0 && total < MIN_VALID_DOWNLOAD_BYTES) {
@@ -8242,7 +8243,10 @@ async function startInAppDownload(url, videoId, title, poster, fallbackSizeText,
     if (activeToastDlId === videoId) toast.classList.add("hidden");
 
     if (err?.partialSaved && !wasCancelled) {
-      const isExpired = err.httpStatus === 403 || err.httpStatus === 404 || err.httpStatus === 410;
+      const isExpired = err.httpStatus === 400 || err.httpStatus === 401 || err.httpStatus === 403 || err.httpStatus === 404 || err.httpStatus === 410;
+      if (!wasPaused) {
+        console.warn(`[DL] Interrupted ${safeName} (status=${err.httpStatus || 0}, expired=${isExpired}, received=${formatBytes(err.partialBytes || resumeFrom) || "0"}): ${err?.message || err}`);
+      }
       savePartialDownloadRecord({
         videoId, title, showTitle: showTitle || "", poster: poster || "",
         mediaType: mediaType || "", url: downloadUrl, sourceUrl: originalSourceUrl, fallbackSizeText: fallbackSizeText || "",
@@ -8268,6 +8272,7 @@ async function startInAppDownload(url, videoId, title, poster, fallbackSizeText,
       return;
     }
 
+    console.warn(`[DL] Failed ${safeName} (status=${err?.httpStatus || 0}): ${err?.message || err}`);
     const safeBlocked = isDebridSafeMode();
     openSheet(safeBlocked ? "In-App Download Blocked" : "In-App Download Failed", "");
     const body = document.getElementById("sheetBody");
