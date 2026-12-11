@@ -7,7 +7,7 @@ if (typeof Promise.withResolvers !== "function") {
   };
 }
 
-const APP_VERSION = "v0.4.21";
+const APP_VERSION = "v0.4.22";
 
 // --- Persistent Crash Log Ring Buffer (survives iOS Jetsam reloads) ---
 const CRASH_LOG_KEY = "vanta_crash_log";
@@ -497,6 +497,7 @@ let videoCheckTimer = null;
 let hudTimer = null;
 let toastTimer = null;
 let isScrubbing = false;
+let seekGuardUntil = 0;
 let lastKnownMediaDuration = 0;
 let subtitleRafId = null;
 let aspectMode = 0;
@@ -612,6 +613,7 @@ let cwPopoverOpenedAt = 0;
 let cwScrollCloseHandler = null;
 let activeDownloads = {};
 let downloadQueue = [];
+const expandedDownloadShows = new Set();
 let dlToastDismissed = false;
 let activeToastDlId = null;
 let lastPlayerTapTime = 0;
@@ -1600,6 +1602,9 @@ async function init() {
     inner.className = "ios-group-inner";
     while (body.firstChild) inner.appendChild(body.firstChild);
     body.appendChild(inner);
+  });
+  document.querySelectorAll("#settingsTab .ios-group.open").forEach(g => {
+    if (g.id !== "secAccount") g.classList.remove("open");
   });
   initSearchOverlay();
   initDownloadToastSwipe();
@@ -2685,7 +2690,7 @@ function updateAuthUI() {
   const signedInBox = document.getElementById("signedInBox");
   signedInBox.classList.toggle("hidden", !loggedIn);
   document.getElementById("loginForm").classList.toggle("hidden", loggedIn);
-  document.getElementById("signOutBtn").classList.toggle("hidden", !loggedIn);
+  document.getElementById("signOutBtn").classList.toggle("hidden", !loggedIn || !isMasterProfileActive());
   document.getElementById("authActionBtn").textContent = loggedIn ? "Sync Now" : "Sign In & Sync";
   if (loggedIn) {
     document.getElementById("emailDisplay").textContent = activeProfile?.name
@@ -3095,7 +3100,7 @@ function renderCachedHomeSnapshot() {
   return false;
 }
 
-function signOut() {
+function performSignOut() {
   localStorage.removeItem("stremio_authKey");
   localStorage.removeItem(MASTER_AUTH_STORAGE_KEY);
   localStorage.removeItem(ACTIVE_PROFILE_STORAGE_KEY);
@@ -3112,6 +3117,31 @@ function signOut() {
     }
   });
   location.reload();
+}
+
+function signOut() {
+  if (!isMasterProfileActive()) {
+    showToast("Only the Master profile can sign out.");
+    return;
+  }
+  openSheet("Sign Out?", "");
+  const body = document.getElementById("sheetBody");
+  body.innerHTML = `<p style="color:var(--muted); font-size:0.88rem; line-height:1.45; margin:0 0 16px;">Sign out of <strong>${escHtml(userEmail || "your Stremio account")}</strong> on this device? Your saved offline downloads will stay on your device.</p>`;
+  const confirmBtn = document.createElement("button");
+  confirmBtn.className = "btn-primary";
+  confirmBtn.style.cssText = "width:100%; margin-bottom:10px; background:rgba(248,113,113,0.2); color:var(--danger); border:1px solid rgba(248,113,113,0.42);";
+  confirmBtn.textContent = "Sign Out";
+  confirmBtn.onclick = () => {
+    closeSheet();
+    performSignOut();
+  };
+  body.appendChild(confirmBtn);
+  const cancelBtn = document.createElement("button");
+  cancelBtn.className = "btn-secondary";
+  cancelBtn.style.width = "100%";
+  cancelBtn.textContent = "Cancel";
+  cancelBtn.onclick = closeSheet;
+  body.appendChild(cancelBtn);
 }
 
 async function refreshLibraryAndCWOnly() {
@@ -5560,39 +5590,64 @@ function toggleSeasonWatched(seasonNum) {
 
   const seasonLabel = seasonNum === 0 ? "Specials" : `Season ${seasonNum}`;
   showToast(allWatched ? `Marked ${seasonLabel} unwatched` : `Marked ${seasonLabel} watched`);
-  renderEpisodes(seasonNum);
+  syncEpisodeWatchedUIInPlace(seasonNum);
   if (Array.isArray(currentDetailMeta?.videos) && currentDetailMeta.videos.length) {
     syncSeriesWatchedBitfieldToStremio(seriesId, currentDetailMeta.videos, currentWatchedEpisodeIds, currentDetailMeta);
   }
 }
 
-function renderEpisodes(seasonNum) {
-  const listEl = document.getElementById("episodeList");
+function updateSeasonWatchedHeader(seasonNum) {
   const actionRow = document.getElementById("seasonActionRow");
   const countEl = document.getElementById("seasonEpCount");
   const watchBtn = document.getElementById("seasonWatchBtn");
   const eps = currentVideosBySeason[seasonNum] || [];
-  listEl.innerHTML = "";
-
-  if (actionRow && countEl && watchBtn) {
-    if (eps.length) {
-      const seriesId = currentDetailMeta?._id || "";
-      const epIds = eps.map(ep => ep.id || `${seriesId}:${ep.season}:${ep.episode}`);
-      const watchedCount = epIds.filter(id => currentWatchedEpisodeIds.has(id)).length;
-      const allWatched = watchedCount === epIds.length;
-      countEl.textContent = watchedCount > 0
-        ? `${eps.length} episode${eps.length === 1 ? "" : "s"} · ${watchedCount} watched`
-        : `${eps.length} episode${eps.length === 1 ? "" : "s"}`;
-      watchBtn.classList.toggle("is-watched", allWatched);
-      watchBtn.innerHTML = allWatched
-        ? `<svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="3" stroke-linecap="round" stroke-linejoin="round"><polyline points="20 6 9 17 4 12"></polyline></svg><span>Season Watched</span>`
-        : `<span>Mark Season Watched</span>`;
-      watchBtn.onclick = () => toggleSeasonWatched(seasonNum);
-      actionRow.classList.remove("hidden");
-    } else {
-      actionRow.classList.add("hidden");
-    }
+  if (!actionRow || !countEl || !watchBtn) return;
+  if (eps.length) {
+    const seriesId = currentDetailMeta?._id || "";
+    const epIds = eps.map(ep => ep.id || `${seriesId}:${ep.season}:${ep.episode}`);
+    const watchedCount = epIds.filter(id => currentWatchedEpisodeIds.has(id)).length;
+    const allWatched = watchedCount === epIds.length;
+    countEl.textContent = watchedCount > 0
+      ? `${eps.length} episode${eps.length === 1 ? "" : "s"} · ${watchedCount} watched`
+      : `${eps.length} episode${eps.length === 1 ? "" : "s"}`;
+    watchBtn.classList.toggle("is-watched", allWatched);
+    watchBtn.innerHTML = allWatched
+      ? `<svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="3" stroke-linecap="round" stroke-linejoin="round"><polyline points="20 6 9 17 4 12"></polyline></svg><span>Season Watched</span>`
+      : `<span>Mark Season Watched</span>`;
+    watchBtn.onclick = () => toggleSeasonWatched(seasonNum);
+    actionRow.classList.remove("hidden");
+  } else {
+    actionRow.classList.add("hidden");
   }
+}
+
+function syncEpisodeWatchedUIInPlace(seasonNum) {
+  updateSeasonWatchedHeader(seasonNum);
+  const listEl = document.getElementById("episodeList");
+  if (!listEl) return;
+  listEl.querySelectorAll(".episode-row[data-video-id]").forEach(row => {
+    const vid = row.dataset.videoId;
+    const isWatched = currentWatchedEpisodeIds.has(vid);
+    const wrap = row.querySelector(".ep-thumb-wrap");
+    if (!wrap) return;
+    const existing = wrap.querySelector(".ep-watched-badge");
+    if (isWatched && !existing) {
+      const b = document.createElement("div");
+      b.className = "ep-watched-badge";
+      b.title = "Watched";
+      b.innerHTML = `<svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="3.2" stroke-linecap="round" stroke-linejoin="round"><polyline points="20 6 9 17 4 12"></polyline></svg>`;
+      wrap.appendChild(b);
+    } else if (!isWatched && existing) {
+      existing.remove();
+    }
+  });
+}
+
+function renderEpisodes(seasonNum) {
+  const listEl = document.getElementById("episodeList");
+  const eps = currentVideosBySeason[seasonNum] || [];
+  listEl.innerHTML = "";
+  updateSeasonWatchedHeader(seasonNum);
 
   eps.forEach(ep => {
     const row = document.createElement("div");
@@ -5605,6 +5660,7 @@ function renderEpisodes(seasonNum) {
     const epName = ep.name || ep.title || `Episode ${ep.episode}`;
     const title = `${ep.episode ? ep.episode + ". " : ""}${epName}`;
     const videoId = ep.id || `${currentDetailMeta._id}:${ep.season}:${ep.episode}`;
+    row.dataset.videoId = videoId;
     const displayTitle = epName;
     const isWatchedEp = currentWatchedEpisodeIds.has(videoId);
 
@@ -5714,7 +5770,7 @@ function openEpisodeContextMenu(ep, videoId, displayTitle, seasonNum, rowEl) {
       localStorage.setItem(getWatchedEpsStorageKey(seriesId), JSON.stringify(Array.from(localSet)));
     } catch (e) {}
     showToast(isWatched ? `Marked S${ep.season}E${ep.episode} unwatched` : `Marked S${ep.season}E${ep.episode} watched`);
-    renderEpisodes(seasonNum);
+    syncEpisodeWatchedUIInPlace(seasonNum);
     if (Array.isArray(currentDetailMeta?.videos) && currentDetailMeta.videos.length) {
       syncSeriesWatchedBitfieldToStremio(seriesId, currentDetailMeta.videos, currentWatchedEpisodeIds, currentDetailMeta);
     }
@@ -6909,6 +6965,7 @@ async function openDownloadPicker(type, videoId, title, poster, showTitle = "") 
   const pvEmbSubListEl = previewBox.querySelector("#dlPreviewEmbSubList");
   const pvOnlineSubListEl = previewBox.querySelector("#dlPreviewOnlineSubList");
   let pvScrubbing = false;
+  let pvSeekGuardUntil = 0;
   let pvActiveStream = null;
   let pvBundledSubPromise = null;
 
@@ -6963,10 +7020,11 @@ async function openDownloadPicker(type, videoId, title, poster, showTitle = "") 
   };
 
   const syncPvTimeUI = () => {
+    if (pvScrubbing || pvVidEl.seeking || Date.now() < pvSeekGuardUntil) return;
     const dur = Number.isFinite(pvVidEl.duration) && pvVidEl.duration > 0 ? pvVidEl.duration : 0;
     const cur = Number.isFinite(pvVidEl.currentTime) ? pvVidEl.currentTime : 0;
     pvTimeEl.textContent = `${formatTime(cur)} / ${formatTime(dur)}`;
-    if (!pvScrubbing && dur > 0) {
+    if (dur > 0) {
       pvScrubEl.max = String(Math.floor(dur));
       pvScrubEl.value = String(Math.floor(cur));
     }
@@ -6988,11 +7046,17 @@ async function openDownloadPicker(type, videoId, title, poster, showTitle = "") 
   pvScrubEl.addEventListener("change", () => {
     pvScrubbing = false;
     const t = Number(pvScrubEl.value || 0);
-    if (Number.isFinite(t)) pvVidEl.currentTime = t;
+    if (Number.isFinite(t)) {
+      pvSeekGuardUntil = Date.now() + 1800;
+      const dur = Number.isFinite(pvVidEl.duration) && pvVidEl.duration > 0 ? pvVidEl.duration : 0;
+      pvTimeEl.textContent = `${formatTime(t)} / ${formatTime(dur)}`;
+      pvVidEl.currentTime = t;
+    }
   });
   pvVidEl.addEventListener("play", syncPvPlayUI);
   pvVidEl.addEventListener("pause", syncPvPlayUI);
   pvVidEl.addEventListener("ended", syncPvPlayUI);
+  pvVidEl.addEventListener("seeked", () => { pvSeekGuardUntil = 0; syncPvTimeUI(); });
   pvVidEl.addEventListener("timeupdate", syncPvTimeUI);
   pvVidEl.addEventListener("loadedmetadata", syncPvTimeUI);
 
@@ -7163,7 +7227,7 @@ async function openDownloadPicker(type, videoId, title, poster, showTitle = "") 
       </div>
       <div class="dl-row-actions">
         ${canPreview ? `<button type="button" class="dl-preview-btn" aria-label="Preview stream" title="Preview">${INLINE_PLAY_SVG}</button>` : ""}
-        <span style="color:var(--progress); font-weight:700; padding-left:2px;">${useVlc ? "VLC ↓" : "↓"}</span>
+        <span class="dl-action-icon${useVlc ? " is-vlc" : ""}">${useVlc ? "VLC ↓" : "↓"}</span>
       </div>
     `;
     const pvBtn = btn.querySelector(".dl-preview-btn");
@@ -7188,36 +7252,90 @@ async function openDownloadPicker(type, videoId, title, poster, showTitle = "") 
     parentEl.appendChild(btn);
   };
 
-  if (quickPicks.length) {
+  // Stream filter bar (Resolution, Size, Language, Sort) matching Show Streams
+  const dlFilters = { res: "all", size: "all", lang: "all", sort: "small" };
+  const { indexed: dlIndexed } = getIndexedFilteredStreams(pool, dlFilters);
+  const resultsContainer = document.createElement("div");
+
+  const renderDownloadLists = () => {
+    resultsContainer.innerHTML = "";
+    const usingFilters = dlFilters.res !== "all" || dlFilters.size !== "all" || dlFilters.lang !== "all" || dlFilters.sort !== "small";
+
+    if (!usingFilters) {
+      if (quickPicks.length) {
+        const lbl = document.createElement("div");
+        lbl.className = "pm-section-label";
+        lbl.textContent = "Quick Picks";
+        resultsContainer.appendChild(lbl);
+        quickPicks.forEach(p => renderStreamBtn(p.stream, p.badge, resultsContainer));
+      }
+      if (rest.length) {
+        const lbl2 = document.createElement("div");
+        lbl2.className = "pm-section-label";
+        lbl2.textContent = `All Streams — Smallest First (${rest.length})`;
+        resultsContainer.appendChild(lbl2);
+
+        const PAGE_SIZE = 25;
+        let renderedCount = 0;
+        const listWrap = document.createElement("div");
+        resultsContainer.appendChild(listWrap);
+
+        const moreBtn = document.createElement("button");
+        moreBtn.className = "btn-secondary";
+        moreBtn.style.cssText = "width:100%; margin-top:6px;";
+        resultsContainer.appendChild(moreBtn);
+
+        const renderNextBatch = () => {
+          const nextEnd = Math.min(rest.length, renderedCount + PAGE_SIZE);
+          for (let i = renderedCount; i < nextEnd; i++) {
+            renderStreamBtn(rest[i], "", listWrap);
+          }
+          renderedCount = nextEnd;
+          const remaining = rest.length - renderedCount;
+          if (remaining > 0) {
+            moreBtn.textContent = `Show More (${remaining} remaining)`;
+            moreBtn.classList.remove("hidden");
+          } else {
+            moreBtn.classList.add("hidden");
+          }
+        };
+        moreBtn.onclick = renderNextBatch;
+        renderNextBatch();
+      }
+      return;
+    }
+
+    const { filtered } = getIndexedFilteredStreams(pool, dlFilters);
     const lbl = document.createElement("div");
     lbl.className = "pm-section-label";
-    lbl.textContent = "Quick Picks";
-    body.appendChild(lbl);
-    quickPicks.forEach(p => renderStreamBtn(p.stream, p.badge, body));
-  }
-  if (rest.length) {
-    const lbl2 = document.createElement("div");
-    lbl2.className = "pm-section-label";
-    lbl2.textContent = `All Streams — Smallest First (${rest.length})`;
-    body.appendChild(lbl2);
+    lbl.textContent = `Matching Streams (${filtered.length})`;
+    resultsContainer.appendChild(lbl);
+
+    if (!filtered.length) {
+      const empty = document.createElement("p");
+      empty.style.cssText = "color:var(--muted); font-size:0.84rem; margin:8px 2px;";
+      empty.textContent = "No streams match these filters.";
+      resultsContainer.appendChild(empty);
+      return;
+    }
 
     const PAGE_SIZE = 25;
     let renderedCount = 0;
     const listWrap = document.createElement("div");
-    body.appendChild(listWrap);
+    resultsContainer.appendChild(listWrap);
 
     const moreBtn = document.createElement("button");
     moreBtn.className = "btn-secondary";
     moreBtn.style.cssText = "width:100%; margin-top:6px;";
-    body.appendChild(moreBtn);
+    resultsContainer.appendChild(moreBtn);
 
     const renderNextBatch = () => {
-      const nextEnd = Math.min(rest.length, renderedCount + PAGE_SIZE);
+      const nextEnd = Math.min(filtered.length, renderedCount + PAGE_SIZE);
       for (let i = renderedCount; i < nextEnd; i++) {
-        renderStreamBtn(rest[i], "", listWrap);
+        renderStreamBtn(filtered[i].s, "", listWrap);
       }
       renderedCount = nextEnd;
-      const remaining = rest.length - renderedCount;
+      const remaining = filtered.length - renderedCount;
       if (remaining > 0) {
         moreBtn.textContent = `Show More (${remaining} remaining)`;
         moreBtn.classList.remove("hidden");
@@ -7227,7 +7345,77 @@ async function openDownloadPicker(type, videoId, title, poster, showTitle = "") 
     };
     moreBtn.onclick = renderNextBatch;
     renderNextBatch();
+  };
+
+  if (pool.length > 1) {
+    const filterRow = document.createElement("div");
+    filterRow.className = "stream-filter-row";
+
+    const makeDlSelect = (options, initialVal, onChange) => {
+      const sel = document.createElement("select");
+      sel.className = "stream-filter-select";
+      options.forEach(([val, label]) => {
+        const opt = document.createElement("option");
+        opt.value = val;
+        opt.textContent = label;
+        sel.appendChild(opt);
+      });
+      if (options.some(([val]) => val === initialVal)) sel.value = initialVal;
+      sel.classList.toggle("is-active", sel.value !== options[0][0]);
+      sel.onchange = () => {
+        sel.classList.toggle("is-active", sel.value !== options[0][0]);
+        onChange(sel.value);
+      };
+      return sel;
+    };
+
+    const resOrder = ["4K", "1080p", "720p", "480p", "Other"];
+    const presentRes = resOrder.filter(r => dlIndexed.some(x => x.resBucket === r));
+    if (presentRes.length > 1) {
+      filterRow.appendChild(makeDlSelect(
+        [["all", "Res: All"], ...presentRes.map(r => [r, r])],
+        dlFilters.res,
+        v => { dlFilters.res = v; renderDownloadLists(); }
+      ));
+    }
+
+    const sizeDefs = [["lt2", "< 2 GB"], ["2to6", "2–6 GB"], ["6to15", "6–15 GB"], ["15plus", "15 GB+"]];
+    const presentSizes = sizeDefs.filter(([k]) => dlIndexed.some(x => x.sizeBucket === k));
+    if (presentSizes.length > 1) {
+      filterRow.appendChild(makeDlSelect(
+        [["all", "Size: Any"], ...presentSizes],
+        dlFilters.size,
+        v => { dlFilters.size = v; renderDownloadLists(); }
+      ));
+    }
+
+    const langOpts = [];
+    if (dlIndexed.some(x => x.langs.has("multi"))) langOpts.push(["multi", "Multi / Dual"]);
+    for (const l of LANGUAGE_LIST) {
+      if (l.streamRe && dlIndexed.some(x => x.langs.has(l.code))) langOpts.push([l.code, l.name]);
+    }
+    if (langOpts.length > 0) {
+      filterRow.appendChild(makeDlSelect(
+        [["all", "Lang: All"], ...langOpts],
+        dlFilters.lang,
+        v => { dlFilters.lang = v; renderDownloadLists(); }
+      ));
+    }
+
+    const hasSizes = dlIndexed.some(x => (x.s._sizeBytes || 0) > 0);
+    if (hasSizes) {
+      filterRow.appendChild(makeDlSelect(
+        [["small", "Sort: Smallest"], ["best", "Sort: Best"], ["large", "Sort: Largest"]],
+        dlFilters.sort,
+        v => { dlFilters.sort = v; renderDownloadLists(); }
+      ));
+    }
+
+    if (filterRow.children.length) body.appendChild(filterRow);
   }
+
+  body.appendChild(resultsContainer);
+  renderDownloadLists();
 }
 
 function removeFromDownloadQueue(videoId) {
@@ -7341,7 +7529,7 @@ async function fetchChunkWithRetry(url, start, end, signal, maxAttempts = 3) {
       }
       lastErr = new Error("HTTP " + res.status);
       lastErr.httpStatus = res.status;
-      if (res.status === 400 || res.status === 401 || res.status === 403 || res.status === 404 || res.status === 410) break;
+      if (res.status === 400 || res.status === 401 || res.status === 403 || res.status === 404 || res.status === 410 || res.status === 416) break;
     } catch (e) {
       if (e && e.name === "AbortError") throw e;
       lastErr = e;
@@ -7448,7 +7636,7 @@ function downloadInOpfsWorker(url, fileName, total, onProgress, signal, opts = {
             const curStart = received;
             try {
               const res = await fetchWithFallback(url, proxyUrl, curStart, rangeEnd, abortCtrl.signal);
-              if (res.status === 400 || res.status === 401 || res.status === 403 || res.status === 404 || res.status === 410) {
+              if (res.status === 400 || res.status === 401 || res.status === 403 || res.status === 404 || res.status === 410 || res.status === 416) {
                 httpStatus = res.status;
                 lastErr = new Error("HTTP " + res.status);
                 break;
@@ -7949,107 +8137,45 @@ async function startInAppDownload(url, videoId, title, poster, fallbackSizeText,
       }
       return expErr;
     };
-    const probeDownloadGetXhr = (targetUrl, range) => new Promise((resolve, reject) => {
-      if (controller.signal.aborted) return reject(new DOMException("Aborted", "AbortError"));
-      const xhr = new XMLHttpRequest();
-      let settled = false;
-      const cleanup = () => {
-        controller.signal.removeEventListener("abort", onParentAbort);
-        xhr.onreadystatechange = null;
-        xhr.onload = null;
-        xhr.onerror = null;
-        xhr.ontimeout = null;
-        xhr.onabort = null;
-      };
-      const finishResolve = val => { if (settled) return; settled = true; cleanup(); resolve(val); };
-      const finishReject = err => { if (settled) return; settled = true; cleanup(); reject(err); };
-      const buildInfo = () => ({
-        status: xhr.status,
-        ok: xhr.status >= 200 && xhr.status < 300,
-        url: xhr.responseURL || targetUrl,
-        contentRange: xhr.getResponseHeader("Content-Range") || "",
-        contentLengthHeader: Number(xhr.getResponseHeader("Content-Length") || 0) || 0
-      });
-      const onParentAbort = () => {
-        try { xhr.abort(); } catch {}
-        finishReject(new DOMException("Aborted", "AbortError"));
-      };
-      controller.signal.addEventListener("abort", onParentAbort, { once: true });
-      xhr.open("GET", targetUrl, true);
-      xhr.responseType = "arraybuffer";
-      xhr.timeout = 10000;
-      if (range) xhr.setRequestHeader("Range", range);
-      xhr.onreadystatechange = () => {
-        if (settled) return;
-        if (xhr.readyState === 2) {
-          if (xhr.status === 0) return;
-          if (xhr.status !== 206) {
-            const info = buildInfo();
-            try { xhr.abort(); } catch {}
-            finishResolve(info);
-          }
-        }
-      };
-      xhr.onload = () => finishResolve(buildInfo());
-      xhr.ontimeout = () => {
-        if (controller.signal.aborted) return finishReject(new DOMException("Aborted", "AbortError"));
-        const tErr = new Error("DL_PROBE_TIMEOUT");
-        tErr.code = "DL_PROBE_TIMEOUT";
-        finishReject(tErr);
-      };
-      xhr.onerror = () => {
-        if (controller.signal.aborted) return finishReject(new DOMException("Aborted", "AbortError"));
-        finishReject(new Error("XHR_NETWORK_ERROR"));
-      };
-      xhr.onabort = () => {
-        if (!settled) finishReject(new DOMException("Aborted", "AbortError"));
-      };
-      try { xhr.send(); } catch (sendErr) { finishReject(sendErr); }
-    });
-
     const probeDownloadOnce = async (targetUrl, { method = "GET", range = null, directFetch = false } = {}) => {
       if (controller.signal.aborted) throw new DOMException("Aborted", "AbortError");
-      if (method === "HEAD") {
-        const probeCtrl = new AbortController();
-        let timedOut = false;
-        const onParentAbort = () => probeCtrl.abort();
-        controller.signal.addEventListener("abort", onParentAbort, { once: true });
-        const timer = setTimeout(() => { timedOut = true; probeCtrl.abort(); }, 10000);
-        try {
-          const res = directFetch
-            ? await fetch(targetUrl, { method: "HEAD", cache: "no-store", signal: probeCtrl.signal })
-            : await mediaFetch(targetUrl, { method: "HEAD", cache: "no-store", signal: probeCtrl.signal });
-          return {
-            status: res.status,
-            ok: Boolean(res.ok),
-            url: res.url || targetUrl,
-            contentRange: res.headers.get("Content-Range") || "",
-            contentLengthHeader: Number(res.headers.get("Content-Length") || 0) || 0
-          };
-        } catch (err) {
-          if (timedOut && !controller.signal.aborted) {
-            const tErr = new Error("DL_PROBE_TIMEOUT");
-            tErr.code = "DL_PROBE_TIMEOUT";
-            throw tErr;
-          }
-          throw err;
-        } finally {
-          clearTimeout(timer);
-          controller.signal.removeEventListener("abort", onParentAbort);
-        }
-      }
-
+      const probeCtrl = new AbortController();
+      let timedOut = false;
+      const onParentAbort = () => probeCtrl.abort();
+      controller.signal.addEventListener("abort", onParentAbort, { once: true });
+      const timer = setTimeout(() => { timedOut = true; probeCtrl.abort(); }, 10000);
       try {
-        const info = await probeDownloadGetXhr(targetUrl, range);
-        if (info.ok || directFetch || isDebridSafeMode()) return info;
-        const proxy = (localStorage.getItem("alder_proxy") || DEFAULT_PROXY || "").trim();
-        if (!proxy) return info;
-        return await probeDownloadGetXhr(proxy + encodeURIComponent(targetUrl), range);
+        const fetchOpts = {
+          method,
+          cache: "no-store",
+          signal: probeCtrl.signal,
+          ...(range ? { headers: { Range: range } } : {})
+        };
+        const res = directFetch ? await fetch(targetUrl, fetchOpts) : await mediaFetch(targetUrl, fetchOpts);
+        const info = {
+          status: res.status,
+          ok: Boolean(res.ok),
+          url: res.url || targetUrl,
+          contentRange: res.headers.get("Content-Range") || "",
+          contentLengthHeader: Number(res.headers.get("Content-Length") || 0) || 0,
+          acceptRanges: (res.headers.get("Accept-Ranges") || "").toLowerCase(),
+          contentType: (res.headers.get("Content-Type") || "").toLowerCase()
+        };
+        try { res.body?.cancel?.(); } catch {}
+        if (method === "GET" && res.status !== 206) {
+          try { probeCtrl.abort(); } catch {}
+        }
+        return info;
       } catch (err) {
-        if (controller.signal.aborted || err?.name === "AbortError" || directFetch || isDebridSafeMode()) throw err;
-        const proxy = (localStorage.getItem("alder_proxy") || DEFAULT_PROXY || "").trim();
-        if (!proxy) throw err;
-        return await probeDownloadGetXhr(proxy + encodeURIComponent(targetUrl), range);
+        if (timedOut && !controller.signal.aborted) {
+          const tErr = new Error("DL_PROBE_TIMEOUT");
+          tErr.code = "DL_PROBE_TIMEOUT";
+          throw tErr;
+        }
+        throw err;
+      } finally {
+        clearTimeout(timer);
+        controller.signal.removeEventListener("abort", onParentAbort);
       }
     };
 
@@ -8102,7 +8228,11 @@ async function startInAppDownload(url, videoId, title, poster, fallbackSizeText,
         const crTotal = parseContentRangeTotal(probe.contentRange);
         if (crTotal) total = crTotal;
       } else if (probe.ok) {
+        if (probe.acceptRanges === "bytes") supportsRange = true;
         total = probe.contentLengthHeader || total || 0;
+        console.log(`[DL] Range probe status=${probe.status}, acceptRanges=${probe.acceptRanges || "none"}, cl=${probe.contentLengthHeader}, type=${probe.contentType || "?"}`);
+      } else {
+        console.log(`[DL] Range probe non-ok status=${probe.status}, type=${probe.contentType || "?"}`);
       }
       if (!total && headLength > 1024) total = headLength;
 
@@ -8127,6 +8257,7 @@ async function startInAppDownload(url, videoId, title, poster, fallbackSizeText,
       }
     } catch (probeErr) {
       if (probeErr && ((probeErr.name === "AbortError" && controller.signal.aborted) || probeErr.httpStatus === 400 || probeErr.httpStatus === 401 || probeErr.httpStatus === 403 || probeErr.httpStatus === 404 || probeErr.httpStatus === 410)) throw probeErr;
+      console.log(`[DL] Range probe skipped (${probeErr?.code || probeErr?.message || probeErr})`);
     }
 
     if (total > 0 && total < MIN_VALID_DOWNLOAD_BYTES) {
@@ -8144,10 +8275,9 @@ async function startInAppDownload(url, videoId, title, poster, fallbackSizeText,
     }
     if (!dlToastDismissed && activeToastDlId === videoId) titleEl.textContent = `Downloading ${title}`;
 
-    let savedRecord = null;
-    if (supportsRange && total > 0) {
-      const chunkedRes = await downloadChunkedToStorage(downloadUrl, videoId, total, updateProgress, controller.signal, {
-        resumeFrom,
+    const runChunkedDownload = async (targetUrl, targetTotal, startOffset) => {
+      const chunkedRes = await downloadChunkedToStorage(targetUrl, videoId, targetTotal, updateProgress, controller.signal, {
+        resumeFrom: startOffset,
         isMkv,
         opfsFile: safeName,
         onStorageMode: useOpfs => {
@@ -8159,25 +8289,76 @@ async function startInAppDownload(url, videoId, title, poster, fallbackSizeText,
         onCheckpoint: (recBytes, totBytes, opfsName) => {
           savePartialDownloadRecord({
             videoId, title, showTitle: showTitle || "", poster: poster || "",
-            mediaType: mediaType || "", url: downloadUrl, sourceUrl: originalSourceUrl, fallbackSizeText: fallbackSizeText || "",
+            mediaType: mediaType || "", url: targetUrl, sourceUrl: originalSourceUrl, fallbackSizeText: fallbackSizeText || "",
             opfsFile: opfsName, isMkv, received: recBytes, total: totBytes, expired: false
           });
         },
         isCancelled: () => Boolean(activeDownloads[videoId]?.cancelled),
         isPaused: () => Boolean(activeDownloads[videoId]?.paused)
       });
-      savedRecord = {
+      return {
         videoId, title, showTitle: showTitle || "", poster: poster || "",
         isMkv,
         sizeBytes: chunkedRes.sizeBytes,
         ...(chunkedRes.opfsFile ? { opfsFile: chunkedRes.opfsFile } : { blob: chunkedRes.blob }),
         createdAt: Date.now()
       };
+    };
+
+    const isExpCode = st => st === 400 || st === 401 || st === 403 || st === 404 || st === 410;
+    let savedRecord = null;
+    let expectedFinalBytes = total || 0;
+
+    if (supportsRange && total > 0) {
+      try {
+        savedRecord = await runChunkedDownload(downloadUrl, total, resumeFrom);
+      } catch (wErr) {
+        if (isExpCode(wErr?.httpStatus) && originalSourceUrl && originalSourceUrl !== downloadUrl && !activeDownloads[videoId]?.cancelled && !activeDownloads[videoId]?.paused) {
+          console.log(`[DL] Worker hit HTTP ${wErr.httpStatus} on cached CDN URL; re-resolving from original stream URL...`);
+          downloadUrl = originalSourceUrl;
+          try {
+            const reProbe = await probeDownloadOnce(downloadUrl, { method: "GET", range: "bytes=0-0" });
+            if (isExpCode(reProbe.status)) throw makeExpiredErr(reProbe.status);
+            if (reProbe.url) downloadUrl = reProbe.url;
+          } catch (reErr) {
+            if (isExpCode(reErr?.httpStatus)) throw reErr;
+          }
+          savedRecord = await runChunkedDownload(downloadUrl, total, wErr.partialBytes || resumeFrom);
+        } else {
+          throw wErr;
+        }
+      }
     } else {
-      const res = await mediaFetch(downloadUrl, { cache: "no-store", signal: controller.signal });
-      if (!res.ok) throw new Error("HTTP " + res.status);
-      const streamTotal = Number(res.headers.get("Content-Length") || total || 0);
+      const singleCtrl = new AbortController();
+      const onMainAbort = () => singleCtrl.abort();
+      controller.signal.addEventListener("abort", onMainAbort, { once: true });
+      let res;
+      try {
+        res = await mediaFetch(downloadUrl, { cache: "no-store", signal: singleCtrl.signal });
+      } finally {
+        controller.signal.removeEventListener("abort", onMainAbort);
+      }
+      if (!res.ok) {
+        const httpErr = new Error("HTTP " + res.status);
+        httpErr.httpStatus = res.status;
+        throw httpErr;
+      }
+      const respCt = (res.headers.get("Content-Type") || "").toLowerCase();
+      const respAcceptRanges = (res.headers.get("Accept-Ranges") || "").toLowerCase();
+      const respCl = Number(res.headers.get("Content-Length") || 0) || 0;
+      const streamTotal = respCl || total || 0;
+      expectedFinalBytes = respCl || 0;
+      console.log(`[DL] Fallback GET response: status=${res.status}, type=${respCt || "?"}, cl=${respCl}, acceptRanges=${respAcceptRanges || "none"}`);
+
+      if (/^(text\/|application\/json|application\/xml)/i.test(respCt)) {
+        try { res.body?.cancel?.(); } catch {}
+        try { singleCtrl.abort(); } catch {}
+        throw new Error(`Invalid response type (${respCt})`);
+      }
+
       if (streamTotal > 0 && streamTotal < MIN_VALID_DOWNLOAD_BYTES) {
+        try { res.body?.cancel?.(); } catch {}
+        try { singleCtrl.abort(); } catch {}
         delete activeDownloads[videoId];
         toast.classList.add("hidden");
         if (activeTab === "downloads") renderDownloadsTab();
@@ -8185,31 +8366,95 @@ async function startInAppDownload(url, videoId, title, poster, fallbackSizeText,
         processNextQueuedDownload();
         return;
       }
-      try {
-        const opfsRes = await streamToOPFS(videoId, res, streamTotal, updateProgress, controller.signal, isMkv, safeName);
-        savedRecord = {
-          videoId, title, showTitle: showTitle || "", poster: poster || "",
-          isMkv,
-          sizeBytes: opfsRes.sizeBytes, opfsFile: opfsRes.opfsFile,
-          createdAt: Date.now()
-        };
-      } catch (opfsErr) {
-        if (opfsErr.name === "AbortError") throw opfsErr;
-        if (opfsErr.message !== "NO_OPFS" && opfsErr.message !== "NO_OPFS_WRITABLE") throw opfsErr;
-        const reader = res.body.getReader();
-        const chunks = [];
-        let received = 0;
-        while (true) {
-          if (controller.signal.aborted) throw new DOMException("Aborted", "AbortError");
-          const { done, value } = await reader.read();
-          if (done) break;
-          chunks.push(value);
-          received += value.byteLength;
-          updateProgress(received, streamTotal);
+
+      // Upgrade to 8 MB resumable OPFS-Worker-Stream if the server advertises Accept-Ranges: bytes + Content-Length
+      if (respAcceptRanges === "bytes" && streamTotal >= MIN_VALID_DOWNLOAD_BYTES && navigator.storage?.getDirectory) {
+        console.log(`[DL] Upgrading fallback GET to OPFS-Worker-Stream (${formatBytes(streamTotal)})`);
+        const upgradedUrl = res.url || downloadUrl;
+        try { res.body?.cancel?.(); } catch {}
+        try { singleCtrl.abort(); } catch {}
+        downloadUrl = upgradedUrl;
+        expectedFinalBytes = streamTotal;
+        savedRecord = await runChunkedDownload(downloadUrl, streamTotal, resumeFrom);
+      } else {
+        try {
+          const opfsRes = await streamToOPFS(videoId, res, streamTotal, updateProgress, controller.signal, isMkv, safeName);
+          savedRecord = {
+            videoId, title, showTitle: showTitle || "", poster: poster || "",
+            isMkv,
+            sizeBytes: opfsRes.sizeBytes, opfsFile: opfsRes.opfsFile,
+            createdAt: Date.now()
+          };
+        } catch (opfsErr) {
+          if (opfsErr.name === "AbortError") throw opfsErr;
+          if (opfsErr.message !== "NO_OPFS" && opfsErr.message !== "NO_OPFS_WRITABLE") throw opfsErr;
+          const reader = res.body.getReader();
+          const chunks = [];
+          let received = 0;
+          while (true) {
+            if (controller.signal.aborted) throw new DOMException("Aborted", "AbortError");
+            const { done, value } = await reader.read();
+            if (done) break;
+            chunks.push(value);
+            received += value.byteLength;
+            updateProgress(received, streamTotal);
+          }
+          const blob = new Blob(chunks, { type: isMkv ? "video/x-matroska" : "video/mp4" });
+          savedRecord = { videoId, title, showTitle: showTitle || "", poster: poster || "", isMkv, sizeBytes: blob.size, blob, createdAt: Date.now() };
         }
-        const blob = new Blob(chunks, { type: isMkv ? "video/x-matroska" : "video/mp4" });
-        savedRecord = { videoId, title, showTitle: showTitle || "", poster: poster || "", isMkv, sizeBytes: blob.size, blob, createdAt: Date.now() };
       }
+    }
+
+    // Post-download integrity check: verify size, truncation, and MKV/MP4 magic header bytes
+    let integrityErr = "";
+    let magicHex = "";
+    try {
+      let headBytes = null;
+      if (savedRecord?.opfsFile && navigator.storage?.getDirectory) {
+        const root = await navigator.storage.getDirectory();
+        const fh = await root.getFileHandle(savedRecord.opfsFile);
+        const f = await fh.getFile();
+        savedRecord.sizeBytes = f.size || savedRecord.sizeBytes;
+        headBytes = new Uint8Array(await f.slice(0, 16).arrayBuffer());
+      } else if (savedRecord?.blob) {
+        headBytes = new Uint8Array(await savedRecord.blob.slice(0, 16).arrayBuffer());
+      }
+      if (headBytes && headBytes.length >= 8) {
+        magicHex = Array.from(headBytes.slice(0, 12)).map(b => b.toString(16).padStart(2, "0")).join(" ");
+        const isEbml = headBytes[0] === 0x1a && headBytes[1] === 0x45 && headBytes[2] === 0xdf && headBytes[3] === 0xa3;
+        const isFtyp = headBytes[4] === 0x66 && headBytes[5] === 0x74 && headBytes[6] === 0x79 && headBytes[7] === 0x70;
+        const isTs = headBytes[0] === 0x47;
+        const isRiff = headBytes[0] === 0x52 && headBytes[1] === 0x49 && headBytes[2] === 0x46 && headBytes[3] === 0x46;
+        if (isEbml) savedRecord.isMkv = true;
+        else if (isFtyp) savedRecord.isMkv = false;
+        if (!isEbml && !isFtyp && !isTs && !isRiff) {
+          integrityErr = `Unrecognized video header (magic=${magicHex})`;
+        }
+      }
+      if (!integrityErr && savedRecord.sizeBytes < MIN_VALID_DOWNLOAD_BYTES) {
+        integrityErr = `File too small (${formatBytes(savedRecord.sizeBytes) || savedRecord.sizeBytes + " B"})`;
+      } else if (!integrityErr && expectedFinalBytes > MIN_VALID_DOWNLOAD_BYTES && savedRecord.sizeBytes < expectedFinalBytes * 0.95) {
+        integrityErr = `File truncated (${formatBytes(savedRecord.sizeBytes)} of ${formatBytes(expectedFinalBytes)})`;
+      }
+    } catch (chkErr) {
+      console.warn("[DL] Integrity check read warning:", chkErr?.message || chkErr);
+    }
+
+    if (integrityErr) {
+      console.warn(`[DL] Integrity check failed for ${safeName}: ${integrityErr}`);
+      if (savedRecord?.opfsFile && navigator.storage?.getDirectory) {
+        try {
+          const root = await navigator.storage.getDirectory();
+          await root.removeEntry(savedRecord.opfsFile);
+        } catch (e) {}
+      }
+      removePartialDownloadRecord(videoId);
+      delete activeDownloads[videoId];
+      if (activeToastDlId === videoId) toast.classList.add("hidden");
+      if (activeTab === "downloads") renderDownloadsTab();
+      openSheet("Invalid Download Discarded", `<p style="color:var(--muted); font-size:0.86rem; line-height:1.45; margin:0;">That source returned incomplete or non-video data (${escHtml(integrityErr)}). Pick a different stream for this title.</p>`);
+      processNextQueuedDownload();
+      return;
     }
 
     const savedSubs = await fetchBestSubtitleForOffline(mediaType, videoId).catch(() => []);
@@ -8241,6 +8486,21 @@ async function startInAppDownload(url, videoId, title, poster, fallbackSizeText,
     const lastTotal = activeDownloads[videoId]?.total || knownTotal || 0;
     delete activeDownloads[videoId];
     if (activeToastDlId === videoId) toast.classList.add("hidden");
+
+    if (err?.httpStatus === 416 && !wasCancelled) {
+      console.warn(`[DL] Truncated source ${safeName} (HTTP 416 at ${formatBytes(err.partialBytes || resumeFrom) || "0"}) — discarding partial`);
+      removePartialDownloadRecord(videoId);
+      if (safeName && navigator.storage?.getDirectory) {
+        try {
+          const root = await navigator.storage.getDirectory();
+          await root.removeEntry(safeName);
+        } catch (e) {}
+      }
+      if (activeTab === "downloads") renderDownloadsTab();
+      showToast("Source file ended early / truncated — pick another stream.", 3600);
+      processNextQueuedDownload();
+      return;
+    }
 
     if (err?.partialSaved && !wasCancelled) {
       const isExpired = err.httpStatus === 400 || err.httpStatus === 401 || err.httpStatus === 403 || err.httpStatus === 404 || err.httpStatus === 410;
@@ -8301,13 +8561,23 @@ async function startInAppDownload(url, videoId, title, poster, fallbackSizeText,
   }
 }
 
+function formatDownloadEpTag(videoId, title = "") {
+  const parts = String(videoId || "").split(":");
+  if (parts.length >= 3 && /^\d+$/.test(parts[1]) && /^\d+$/.test(parts[2])) {
+    return `S${parts[1]}E${parts[2]}`;
+  }
+  const m = String(title || "").match(/\((\d+)[×x](\d+)\)/i);
+  return m ? `S${m[1]}E${m[2]}` : "";
+}
+
 function updateActiveDownloadRowUI(videoId) {
   const dl = activeDownloads[videoId];
   if (!dl) return;
   const safeKey = videoId.replace(/[^a-zA-Z0-9_-]/g, "_");
   const metaEl = document.getElementById(`adl-meta-${safeKey}`);
   const barEl = document.getElementById(`adl-bar-${safeKey}`);
-  if (metaEl) metaEl.textContent = `${dl.status}${dl.total > 0 ? ` (${dl.pct}%)` : ""}`;
+  const epTag = formatDownloadEpTag(dl.videoId, dl.title);
+  if (metaEl) metaEl.textContent = `${epTag ? epTag + " • " : ""}${dl.status}${dl.total > 0 ? ` (${dl.pct}%)` : ""}`;
   if (barEl) barEl.style.width = `${dl.total > 0 ? dl.pct : 30}%`;
 }
 
@@ -8342,7 +8612,6 @@ async function renderDownloadsTab() {
       <span class="storage-meter-val">${formatBytes(usedBytes) || "0 MB"} used</span>
       <span class="storage-meter-sub">${subParts.join(" • ")}</span>
     </div>
-    <button id="storageCleanupBtn" class="storage-cleanup-btn" onclick="cleanupOrphanedOpfsFiles(true)">Clean Up</button>
   `;
   wrap.appendChild(meterCard);
 
@@ -8355,6 +8624,7 @@ async function renderDownloadsTab() {
 
     activeList.forEach(dl => {
       const safeKey = dl.videoId.replace(/[^a-zA-Z0-9_-]/g, "_");
+      const epTag = formatDownloadEpTag(dl.videoId, dl.title);
       const row = document.createElement("div");
       row.className = "dl-item";
       row.style.cursor = "default";
@@ -8362,7 +8632,7 @@ async function renderDownloadsTab() {
         <img class="dl-thumb" src="${escHtml(dl.poster || '')}" />
         <div class="dl-info">
           <div class="dl-title">${escHtml(dl.title)}</div>
-          <div id="adl-meta-${safeKey}" class="dl-meta">${escHtml(dl.status)}${dl.total > 0 ? ` (${dl.pct}%)` : ""}</div>
+          <div id="adl-meta-${safeKey}" class="dl-meta">${escHtml(epTag ? epTag + " • " : "")}${escHtml(dl.status)}${dl.total > 0 ? ` (${dl.pct}%)` : ""}</div>
           <div class="dl-progress-track"><div id="adl-bar-${safeKey}" class="dl-progress-fill" style="width:${dl.total > 0 ? dl.pct : 30}%"></div></div>
         </div>
         <div class="dl-btn-group">
@@ -8394,6 +8664,7 @@ async function renderDownloadsTab() {
     wrap.appendChild(subQ);
 
     downloadQueue.forEach((q, idx) => {
+      const epTag = formatDownloadEpTag(q.videoId, q.title);
       const row = document.createElement("div");
       row.className = "dl-item";
       row.style.cursor = "default";
@@ -8401,7 +8672,7 @@ async function renderDownloadsTab() {
         <img class="dl-thumb" src="${escHtml(q.poster || '')}" />
         <div class="dl-info">
           <div class="dl-title">${escHtml(q.title)}</div>
-          <div class="dl-meta">Waiting in queue (#${idx + 1})${
+          <div class="dl-meta">${escHtml(epTag ? epTag + " • " : "")}Waiting in queue (#${idx + 1})${
             (q.resumeOpts?.resumeFrom > 0 && q.resumeOpts?.knownTotal > 0)
               ? ` • Resuming ${formatBytes(q.resumeOpts.resumeFrom)} / ${formatBytes(q.resumeOpts.knownTotal)}`
               : (q.fallbackSizeText ? ` • ${q.fallbackSizeText}` : "")
@@ -8427,9 +8698,11 @@ async function renderDownloadsTab() {
 
     partialList.forEach(p => {
       const pct = p.total > 0 ? Math.min(99, Math.max(1, Math.round((p.received / p.total) * 100))) : 0;
-      const metaText = p.expired
+      const epTag = formatDownloadEpTag(p.videoId, p.title);
+      const baseMeta = p.expired
         ? "Link expired — discard and re-download"
         : `${formatBytes(p.received) || "0 MB"}${p.total > 0 ? ` / ${formatBytes(p.total)} (${pct}%)` : ""} • Paused`;
+      const metaText = epTag ? `${epTag} • ${baseMeta}` : baseMeta;
       const row = document.createElement("div");
       row.className = "dl-item";
       row.style.cursor = "default";
@@ -8529,7 +8802,7 @@ async function renderDownloadsTab() {
 
       const totalBytes = eps.reduce((sum, e) => sum + (e.sizeBytes || 0), 0);
       const groupEl = document.createElement("div");
-      groupEl.className = "dl-group";
+      groupEl.className = expandedDownloadShows.has(showName) ? "dl-group open" : "dl-group";
       groupEl.innerHTML = `
         <div class="dl-group-header">
           <img class="dl-thumb" src="${escHtml(eps[0].poster || '')}" />
@@ -8546,7 +8819,11 @@ async function renderDownloadsTab() {
         e.stopPropagation();
         playOfflineDownload(eps[0]);
       };
-      groupEl.querySelector(".dl-group-header").onclick = () => groupEl.classList.toggle("open");
+      groupEl.querySelector(".dl-group-header").onclick = () => {
+        const isNowOpen = groupEl.classList.toggle("open");
+        if (isNowOpen) expandedDownloadShows.add(showName);
+        else expandedDownloadShows.delete(showName);
+      };
 
       const body = groupEl.querySelector(".dl-group-body");
       eps.forEach(ep => {
@@ -9155,6 +9432,7 @@ function seekRelative(delta) {
   const nextT = Math.max(0, Math.min(video.duration, base + delta));
   rapidSeekTarget = nextT;
   rapidSeekTs = now;
+  seekGuardUntil = now + 1800;
   markPartyLocalSeek(2500);
   video.currentTime = nextT;
   if (!isScrubbing) {
@@ -9235,6 +9513,7 @@ function onScrubChange() {
     const targetT = (pct / 100) * dur;
     document.getElementById("curTimeLabel").textContent = formatTime(targetT);
     document.getElementById("remTimeLabel").textContent = "-" + formatTime(Math.max(0, dur - targetT));
+    seekGuardUntil = Date.now() + 1800;
     markPartyLocalSeek(2500);
     try { video.currentTime = targetT; } catch (e) {}
   }
@@ -9446,7 +9725,7 @@ function resetPlayerScrubberUI() {
 }
 
 function syncHudScrubberNow() {
-  if (isScrubbing) return;
+  if (isScrubbing || video.seeking || Date.now() < seekGuardUntil) return;
   const dur = getEffectiveDuration();
   if (dur <= 0) return;
   const cur = Number.isFinite(video.currentTime) ? video.currentTime : 0;
@@ -10047,7 +10326,8 @@ function hasActiveStreamFilters() {
   );
 }
 
-function getIndexedFilteredStreams(sourceList = allFoundStreams) {
+function getIndexedFilteredStreams(sourceList = allFoundStreams, filters = activeStreamFilters) {
+  const f = filters || activeStreamFilters;
   const GB = 1073741824;
   const multiLangRe = /(\bmulti\b|\bdual[\s.-]?audio\b|\bdual\b)/i;
   const getResBucket = s => {
@@ -10083,19 +10363,19 @@ function getIndexedFilteredStreams(sourceList = allFoundStreams) {
   });
 
   let filtered = indexed.filter(x => {
-    if (activeStreamFilters.res !== "all" && x.resBucket !== activeStreamFilters.res) return false;
-    if (activeStreamFilters.size !== "all" && x.sizeBucket !== activeStreamFilters.size) return false;
-    if (activeStreamFilters.lang !== "all" && !x.langs.has(activeStreamFilters.lang)) return false;
+    if (f.res !== "all" && x.resBucket !== f.res) return false;
+    if (f.size !== "all" && x.sizeBucket !== f.size) return false;
+    if (f.lang !== "all" && !x.langs.has(f.lang)) return false;
     return true;
   });
 
-  if (activeStreamFilters.sort === "small") {
+  if (f.sort === "small") {
     filtered = filtered.slice().sort((a, b) => {
       const sa = a.s._sizeBytes || Number.MAX_SAFE_INTEGER;
       const sb = b.s._sizeBytes || Number.MAX_SAFE_INTEGER;
       return sa - sb || a.origIdx - b.origIdx;
     });
-  } else if (activeStreamFilters.sort === "large") {
+  } else if (f.sort === "large") {
     filtered = filtered.slice().sort((a, b) => {
       const sa = a.s._sizeBytes || -1;
       const sb = b.s._sizeBytes || -1;
@@ -10103,7 +10383,7 @@ function getIndexedFilteredStreams(sourceList = allFoundStreams) {
     });
   }
 
-  const isFiltered = activeStreamFilters.res !== "all" || activeStreamFilters.size !== "all" || activeStreamFilters.lang !== "all";
+  const isFiltered = f.res !== "all" || f.size !== "all" || f.lang !== "all";
   return { indexed, filtered, isFiltered };
 }
 
@@ -11322,7 +11602,7 @@ video.addEventListener("playing", () => {
 });
 
 video.addEventListener("play", () => { keepPausedOnSwitch = false; cancelAutoNext(); updatePlayPauseIcon(); updateMediaSessionPosition(); scheduleHudHide(); startSubtitleRaf(); });
-video.addEventListener("seeked", () => { updateSubtitleOverlay(); });
+video.addEventListener("seeked", () => { seekGuardUntil = 0; syncHudScrubberNow(); updateSubtitleOverlay(); });
 video.addEventListener("pause", () => {
   stopSubtitleRaf();
   updatePlayPauseIcon();
