@@ -7,7 +7,7 @@ if (typeof Promise.withResolvers !== "function") {
   };
 }
 
-const APP_VERSION = "v0.4.17";
+const APP_VERSION = "v0.4.18";
 
 // --- Persistent Crash Log Ring Buffer (survives iOS Jetsam reloads) ---
 const CRASH_LOG_KEY = "vanta_crash_log";
@@ -1599,6 +1599,13 @@ async function init() {
     loadProfilePrefsIntoActive(activeProfile.id);
   }
   generateAppIcon(savedIcon);
+  document.querySelectorAll(".ios-group-body").forEach(body => {
+    if (body.firstElementChild?.classList?.contains("ios-group-inner")) return;
+    const inner = document.createElement("div");
+    inner.className = "ios-group-inner";
+    while (body.firstChild) inner.appendChild(body.firstChild);
+    body.appendChild(inner);
+  });
   initDownloadToastSwipe();
   initNativeGestures();
   applySubtitleAppearance();
@@ -1711,9 +1718,16 @@ function switchTab(tab, force = false) {
   activeTab = tab;
   document.getElementById("searchView").classList.add("hidden");
   ["home", "discover", "library", "live", "downloads", "settings"].forEach(t => {
-    document.getElementById(`${t}Tab`).classList.toggle("hidden", t !== tab);
+    const tabEl = document.getElementById(`${t}Tab`);
+    const isTarget = t === tab;
+    tabEl.classList.toggle("hidden", !isTarget);
+    tabEl.classList.remove("tab-entering");
+    if (isTarget && prevTab && prevTab !== tab) {
+      void tabEl.offsetWidth;
+      tabEl.classList.add("tab-entering");
+    }
     const navBtn = document.getElementById(`nav${t.charAt(0).toUpperCase() + t.slice(1)}`);
-    if (navBtn) navBtn.classList.toggle("active", t === tab);
+    if (navBtn) navBtn.classList.toggle("active", isTarget);
   });
   document.getElementById("topSettingsBtn").classList.toggle("active", tab === "settings");
   updateOfflineUI();
@@ -2268,12 +2282,13 @@ function resetStateForProfileSwitch() {
 
 function closeStartupProfileScreen() {
   const el = document.getElementById("profileStartupOverlay");
-  if (!el) return;
+  if (!el || el.classList.contains("hidden")) return;
   if (document.activeElement && el.contains(document.activeElement)) {
     try { document.activeElement.blur(); } catch (e) {}
   }
-  el.classList.add("hidden");
-  syncBodyScrollLock();
+  clearTimeout(el._closeTimer);
+  el.classList.remove("is-visible");
+  el.classList.add("is-closing");
   const resetTop = () => {
     try { window.scrollTo({ top: 0, behavior: "instant" }); }
     catch (e) { window.scrollTo(0, 0); }
@@ -2281,6 +2296,11 @@ function closeStartupProfileScreen() {
   resetTop();
   setTimeout(resetTop, 80);
   setTimeout(resetTop, 220);
+  el._closeTimer = setTimeout(() => {
+    el.classList.add("hidden");
+    el.classList.remove("is-closing");
+    syncBodyScrollLock();
+  }, 240);
 }
 
 async function completeProfileActivation(profile, pin = "", key = masterAuthKey, isInitialLogin = false, errEl = null, pendingEmail = "") {
@@ -2370,7 +2390,8 @@ function openStartupProfileScreen(profiles = cachedAccountProfiles, opts = {}) {
       const isCurrent = !isInitialLogin && activeProfile?.id === p.id;
       const card = document.createElement("button");
       card.type = "button";
-      card.style.cssText = "background:none; border:none; padding:6px; cursor:pointer; display:flex; flex-direction:column; align-items:center; width:104px; color:#fff; -webkit-tap-highlight-color:transparent;";
+      card.className = "startup-profile-card";
+      card.style.cssText = `background:none; border:none; padding:6px; cursor:pointer; display:flex; flex-direction:column; align-items:center; width:104px; color:#fff; -webkit-tap-highlight-color:transparent; animation-delay:${Math.min(idx * 55, 280)}ms;`;
       card.innerHTML = `
         <div style="padding:3px; border-radius:50%; border:2px solid ${isCurrent ? "var(--progress)" : "transparent"}; transition:transform 0.15s ease;">
           ${buildProfileAvatarHtml(p, 76, idx, p.hasPin)}
@@ -2406,7 +2427,7 @@ function openStartupProfileScreen(profiles = cachedAccountProfiles, opts = {}) {
   const renderStartupPin = (profile, idx) => {
     inPinView = true;
     overlay.innerHTML = `
-      <div style="width:100%; max-width:340px; text-align:center;">
+      <div class="startup-pin-wrap" style="width:100%; max-width:340px; text-align:center;">
         <div style="display:flex; justify-content:center; margin-bottom:14px;">${buildProfileAvatarHtml(profile, 76, idx, true)}</div>
         <div style="font-size:1.15rem; font-weight:700; color:#fff; margin-bottom:4px;">${escHtml(profile.name)}</div>
         <div style="font-size:0.84rem; color:var(--muted); margin-bottom:18px;">Enter the PIN for this profile</div>
@@ -2452,7 +2473,10 @@ function openStartupProfileScreen(profiles = cachedAccountProfiles, opts = {}) {
   };
 
   renderGrid();
-  overlay.classList.remove("hidden");
+  clearTimeout(overlay._closeTimer);
+  overlay.classList.remove("hidden", "is-closing", "is-visible");
+  void overlay.offsetWidth;
+  overlay.classList.add("is-visible");
   syncBodyScrollLock();
   refreshStartupProfilesLive();
 }
@@ -11446,6 +11470,8 @@ let partyRemoteUnlockTimer = null;
 let partySuppressBroadcastUntil = 0;
 let partyDriftResetTimer = null;
 let partyFgResumeTimer = null;
+let friendFgReconnectTimer = null;
+let lastAppHiddenAt = 0;
 let partyReadyVideoId = "";
 let partyStagedStart = false;
 let partyJoinedAt = 0;
@@ -11620,6 +11646,12 @@ function startPeerDisconnectGrace(peerId) {
   }, PARTY_DISCONNECT_GRACE_MS);
   partyDisconnectedPeers.set(peerId, entry);
   partyPeerCount = partyActivePeers.size;
+  if (wasHost && !partyIsHost && !playerOverlay.classList.contains("hidden")) {
+    resetPartyPlaybackRate();
+    lockPartyRemoteApply(1200, false);
+    if (!video.paused) video.pause();
+    showPartySyncOverlay(partyAllowGuestControls ? "Host reconnecting — Tap Play to continue" : "Host reconnecting — paused");
+  }
   updatePartyHudBadge();
   refreshWatchPartySheetIfOpen();
   renderPartyReadyCheck();
@@ -12244,8 +12276,13 @@ function syncLivePartyPeerCount(skipSheetRefresh = false) {
     (Date.now() - partyLastPeerSeenAt) < 10 * 60 * 1000 &&
     (Date.now() - partyLastAutoReconnectAt) > 30000
   );
+  let oldestGraceAt = Infinity;
+  for (const d of partyDisconnectedPeers.values()) {
+    if (d?.disconnectedAt && d.disconnectedAt < oldestGraceAt) oldestGraceAt = d.disconnectedAt;
+  }
+  const graceReadyForReconnect = Number.isFinite(oldestGraceAt) && (Date.now() - oldestGraceAt) >= 15000;
   if (!document.hidden && navigator.onLine && partyRoom && !partyReconnectingRoom &&
-      ((partyActivePeers.size === 0 && partyDisconnectedPeers.size > 0 && (Date.now() - partyLastAutoReconnectAt) > 15000) ||
+      ((partyActivePeers.size === 0 && partyDisconnectedPeers.size > 0 && graceReadyForReconnect && (Date.now() - partyLastAutoReconnectAt) > 15000) ||
        hostNeedsStaleRefresh)) {
     reconnectWatchPartyInPlace();
   }
@@ -12270,9 +12307,9 @@ function tapToSyncParty() {
   if (partyRoom && !partyIsHost && partyLastState?.paused && !partyAllowGuestControls) {
     return;
   }
-  hidePartySyncOverlay();
+  hidePartySyncOverlay(true);
   resetPartyPlaybackRate();
-  if (partyLastState && Number.isFinite(video.duration)) {
+  if (partyLastState && partyLastState.videoId && Number.isFinite(video.duration)) {
     const targetTime = Math.min(video.duration, computePartyTargetTime(partyLastState));
     if (Math.abs((video.currentTime || 0) - targetTime) > PARTY_DRIFT_SEC) {
       lockPartyRemoteApply(4000, true);
@@ -12518,9 +12555,15 @@ function applyRemotePartyState(state, manualForce = false) {
     applyPeerProfile(state.senderId, stateProfile, true);
   }
 
-  // If host went idle (closed player), clear dismissed guard so a future launch can sync normally
+  // If host went idle (closed player), auto-pause guest so they don't drift ahead and rubber-band later
   if (!state.videoId) {
     partyDismissedVideoId = "";
+    if (!partyIsHost && !playerOverlay.classList.contains("hidden")) {
+      resetPartyPlaybackRate();
+      lockPartyRemoteApply(1200, false);
+      if (!video.paused) video.pause();
+      showPartySyncOverlay(partyAllowGuestControls ? "Host left the player — Tap Play to continue" : "Host left the player — paused");
+    }
     if (!document.getElementById("bottomSheet").classList.contains("hidden") &&
         document.getElementById("sheetTitle")?.textContent === "Watch Party") {
       openWatchPartySheet();
@@ -13361,8 +13404,21 @@ video.addEventListener("seeked", () => {
 });
 document.addEventListener("visibilitychange", () => {
   if (document.hidden) {
+    lastAppHiddenAt = Date.now();
     if (partyFgResumeTimer) { clearTimeout(partyFgResumeTimer); partyFgResumeTimer = null; }
+    if (friendFgReconnectTimer) { clearTimeout(friendFgReconnectTimer); friendFgReconnectTimer = null; }
     return;
+  }
+  const hiddenDurationMs = lastAppHiddenAt ? (Date.now() - lastAppHiddenAt) : 0;
+  lastAppHiddenAt = 0;
+  if (navigator.onLine) {
+    if (friendFgReconnectTimer) clearTimeout(friendFgReconnectTimer);
+    friendFgReconnectTimer = setTimeout(() => {
+      friendFgReconnectTimer = null;
+      if (!document.hidden && navigator.onLine) {
+        syncFriendRooms(hiddenDurationMs > 3000);
+      }
+    }, 1200);
   }
   if (!partyRoom) return;
   partySuppressJoinToastsUntil = Date.now() + 4500;
@@ -13784,7 +13840,7 @@ function isFriendOnline(secret) {
   return Boolean(friendRooms.get(secret)?.verifiedPeers?.size > 0);
 }
 
-async function syncFriendRooms() {
+async function syncFriendRooms(forceReconnect = false) {
   if (!navigator.onLine) return;
   const scopeKey = getActiveFriendScopeKey();
   const myFriendSelfId = getFriendSelfId(scopeKey);
@@ -13792,7 +13848,8 @@ async function syncFriendRooms() {
   const validSecrets = new Set(friends.map(f => f.secret));
 
   for (const [sec, slot] of Array.from(friendRooms.entries())) {
-    if (!validSecrets.has(sec) || slot.scopeKey !== scopeKey || slot.myFriendSelfId !== myFriendSelfId) {
+    const isStaleOnResume = Boolean(forceReconnect && slot.verifiedPeers.size === 0);
+    if (forceReconnect || isStaleOnResume || !validSecrets.has(sec) || slot.scopeKey !== scopeKey || slot.myFriendSelfId !== myFriendSelfId) {
       try { slot.room?.leave?.(); } catch (e) {}
       friendRooms.delete(sec);
     }
@@ -13827,8 +13884,8 @@ async function syncFriendRooms() {
 
       const handleHello = (data, peerId) => {
         if (!data || typeof data !== "object") return;
-        const pid = String(peerId || data.peerId || "");
-        if (!pid || pid === slot.selfId) return;
+        const pid = String(peerId || data.peerId || data.friendSelfId || "");
+        if (!pid || (slot.selfId && pid === slot.selfId)) return;
         if (data.deviceId && data.deviceId === getPartyDeviceId()) return;
         if (data.friendSelfId && data.friendSelfId === myFriendSelfId) {
           appendPartyLog("FRIENDS", `Ignored own device in ${friend.name}'s channel (peer=${pid})`);
@@ -13951,7 +14008,11 @@ async function syncFriendRooms() {
         const pid = extractTrysteroPeerId(rawPid);
         if (!pid) return;
         slot.peers.delete(pid);
-        const removed = slot.verifiedPeers.delete(pid);
+        let removed = slot.verifiedPeers.delete(pid);
+        if (slot.peers.size === 0 && slot.verifiedPeers.size > 0) {
+          slot.verifiedPeers.clear();
+          removed = true;
+        }
         if (removed) {
           appendPartyLog("FRIENDS", `${friend.name} went offline (peer=${pid})`);
           updateWatchPartyFriendsBadge();

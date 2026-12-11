@@ -32,7 +32,7 @@ html {
 body {
   margin: 0;
   min-height: 100dvh;
-  background: var(--bg-bottom);
+  background: transparent;
   color: var(--text);
   padding-top: calc(78px + env(safe-area-inset-top));
   padding-bottom: calc(104px + env(safe-area-inset-bottom));
@@ -1064,14 +1064,25 @@ select optgroup {
   height: 16px;
   color: var(--muted);
   flex-shrink: 0;
-  transition: transform 0.2s ease;
+  transition: transform 0.26s cubic-bezier(0.22, 1, 0.36, 1);
 }
 .ios-group.open .ios-chevron { transform: rotate(180deg); }
 .ios-group-body {
-  display: none;
+  display: grid;
+  grid-template-rows: 0fr;
+  opacity: 0;
+  border-top: 0 solid transparent;
+  transition: grid-template-rows 0.26s cubic-bezier(0.22, 1, 0.36, 1), opacity 0.2s ease;
+}
+.ios-group.open .ios-group-body {
+  grid-template-rows: 1fr;
+  opacity: 1;
   border-top: 1px solid rgba(255, 255, 255, 0.07);
 }
-.ios-group.open .ios-group-body { display: block; }
+.ios-group-body > .ios-group-inner {
+  overflow: hidden;
+  min-height: 0;
+}
 .ios-group-pad { padding: 14px 16px; }
 .ios-row {
   display: flex;
@@ -1190,11 +1201,20 @@ select optgroup {
   font-size: 0.65rem;
   font-weight: 600;
   cursor: pointer;
-  transition: background 0.2s ease, color 0.2s ease;
+  transition: background 0.22s ease, color 0.2s ease, transform 0.14s cubic-bezier(0.22, 1, 0.36, 1);
 }
+.nav-item:active { transform: scale(0.91); }
 
-.nav-item svg { width: 20px; height: 20px; stroke: currentColor; fill: none; stroke-width: 2; }
-.nav-item.active { background: rgba(255, 255, 255, 0.12); color: var(--nav-active); }
+.nav-item svg {
+  width: 20px;
+  height: 20px;
+  stroke: currentColor;
+  fill: none;
+  stroke-width: 2;
+  transition: transform 0.24s cubic-bezier(0.34, 1.56, 0.64, 1);
+}
+.nav-item.active { background: rgba(255, 255, 255, 0.13); color: var(--nav-active); }
+.nav-item.active svg { animation: vantaNavPop 0.32s cubic-bezier(0.34, 1.56, 0.64, 1); }
 
 /* See All Catalog Overlay */
 .subpage-view {
@@ -2878,4 +2898,74 @@ body.vanta-player-force-land #friendActionBanner {
   width: min(440px, 78dvh);
   transform: translateY(-50%) rotate(90deg);
   transform-origin: right center;
+}
+
+/* v0.4.18 Polish Micro-Animations */
+@keyframes vantaNavPop {
+  0% { transform: scale(0.84); }
+  55% { transform: scale(1.12); }
+  100% { transform: scale(1); }
+}
+@keyframes vantaTabEnter {
+  from { opacity: 0; transform: translate3d(0, 7px, 0); }
+  to { opacity: 1; transform: translate3d(0, 0, 0); }
+}
+@keyframes vantaFadeUp {
+  from { opacity: 0; transform: translate3d(0, 14px, 0) scale(0.96); }
+  to { opacity: 1; transform: translate3d(0, 0, 0) scale(1); }
+}
+.tab-entering {
+  animation: vantaTabEnter 0.18s cubic-bezier(0.22, 1, 0.36, 1) both;
+}
+#profileStartupOverlay {
+  opacity: 0;
+  transition: opacity 0.24s cubic-bezier(0.22, 1, 0.36, 1), transform 0.24s cubic-bezier(0.22, 1, 0.36, 1);
+}
+#profileStartupOverlay.is-visible {
+  opacity: 1;
+  transform: scale(1);
+}
+#profileStartupOverlay.is-closing {
+  opacity: 0;
+  transform: scale(1.03);
+  pointer-events: none;
+}
+.startup-profile-card {
+  animation: vantaFadeUp 0.32s cubic-bezier(0.22, 1, 0.36, 1) both;
+  transition: transform 0.15s cubic-bezier(0.22, 1, 0.36, 1), opacity 0.15s ease;
+}
+.startup-profile-card:active {
+  transform: scale(0.92);
+}
+.startup-pin-wrap {
+  animation: vantaFadeUp 0.24s cubic-bezier(0.22, 1, 0.36, 1) both;
+}
+.settings-gear-btn,
+.btn-primary,
+.btn-secondary,
+.pill-tab,
+.sheet-option,
+.glass-circle,
+.hud-pill-btn {
+  transition: transform 0.14s cubic-bezier(0.22, 1, 0.36, 1), background 0.18s ease, border-color 0.18s ease, opacity 0.16s ease;
+}
+.settings-gear-btn:active,
+.glass-circle:active,
+.hud-pill-btn:active { transform: scale(0.91); }
+.btn-primary:active,
+.btn-secondary:active,
+.pill-tab:active { transform: scale(0.96); }
+.sheet-option:active { transform: scale(0.985); }
+
+@media (prefers-reduced-motion: reduce) {
+  .tab-entering,
+  .startup-profile-card,
+  .startup-pin-wrap,
+  .nav-item.active svg {
+    animation: none !important;
+  }
+  .ios-group-body,
+  #profileStartupOverlay {
+    transition: none !important;
+  }
 }
