@@ -7,7 +7,7 @@ if (typeof Promise.withResolvers !== "function") {
   };
 }
 
-const APP_VERSION = "v0.4.24";
+const APP_VERSION = "v0.4.25";
 
 // --- Persistent Crash Log Ring Buffer (survives iOS Jetsam reloads) ---
 const CRASH_LOG_KEY = "vanta_crash_log";
@@ -2685,6 +2685,8 @@ function renderProfileSettingsControls(signedInBox) {
   }
 }
 
+let lastAuthUiLoggedIn = null;
+
 function updateAuthUI() {
   const loggedIn = Boolean(authKey);
   const signedInBox = document.getElementById("signedInBox");
@@ -2701,7 +2703,10 @@ function updateAuthUI() {
     renderProfileSettingsControls(signedInBox);
   }
   const secAccount = document.getElementById("secAccount");
-  if (secAccount) secAccount.classList.toggle("open", !loggedIn);
+  if (secAccount && lastAuthUiLoggedIn !== loggedIn) {
+    secAccount.classList.toggle("open", !loggedIn);
+    lastAuthUiLoggedIn = loggedIn;
+  }
   applyProfileAddonPermissions();
   updateSignInBanner();
   updateSettingsSummaries();
@@ -8952,9 +8957,9 @@ async function renderDownloadsTab() {
         }
         const cleanEpName = String(ep.episodeName || "").trim();
         if (cleanEpName && cleanEpName.toLowerCase() !== String(showName || "").trim().toLowerCase()) {
-          return seTag ? `${cleanEpName} (${seTag})` : cleanEpName;
+          return seTag ? `${seTag} · ${cleanEpName}` : cleanEpName;
         }
-        if (seTag && epNum) return `Episode ${epNum} (${seTag})`;
+        if (seTag && epNum) return `${seTag} · Episode ${epNum}`;
         return ep.title || "";
       };
 
@@ -13661,6 +13666,7 @@ async function shareWatchPartyInvite() {
 
 function openWatchPartySheet(opts = null) {
   clearTimeout(hudTimer);
+  if (navigator.onLine) reannounceOfflineFriends();
   const body = document.getElementById("sheetBody");
   openSheet("Watch Party", "", resolvePlayerMenuBackOpts(opts));
   body.innerHTML = "";
@@ -14476,6 +14482,64 @@ function isFriendOnline(secret) {
   return Boolean(friendRooms.get(secret)?.verifiedPeers?.size > 0);
 }
 
+function flushPendingFriendMessages(secret, slot) {
+  if (!secret || !slot?.sendDm || slot.verifiedPeers.size === 0) return;
+  const scopeKey = slot.scopeKey || getActiveFriendScopeKey();
+  const map = loadAllFriendMessages();
+  const key = getFriendMsgBucketKey(secret, scopeKey);
+  const arr = Array.isArray(map[key]) ? map[key] : (Array.isArray(map[secret]) ? map[secret] : null);
+  if (!arr || !arr.length) return;
+  const pendingItems = arr.filter(m => m && m.from === "me" && m.pending);
+  if (!pendingItems.length) return;
+
+  const targetPids = Array.from(slot.verifiedPeers);
+  const friend = findFriendBySecret(secret);
+  let sentCount = 0;
+
+  pendingItems.forEach((m, idx) => {
+    const payload = {
+      id: m.id || `dm_${m.ts || Date.now()}_${idx}`,
+      type: "msg",
+      senderId: slot.selfId || "",
+      name: m.name || getPartyDisplayName() || activeProfile?.name || "Me",
+      deviceId: getPartyDeviceId(),
+      friendSelfId: slot.myFriendSelfId || getFriendSelfId(scopeKey),
+      text: m.text || "",
+      ts: Number(m.ts) || Date.now(),
+      queued: true
+    };
+    setTimeout(() => {
+      try { slot.sendDm(payload, targetPids); } catch (e) {}
+    }, idx * 140);
+    m.pending = false;
+    sentCount++;
+  });
+
+  if (sentCount > 0) {
+    map[key] = arr;
+    if (map[secret] && key !== secret) delete map[secret];
+    saveAllFriendMessages(map);
+    appendPartyLog("FRIENDS", `Delivered ${sentCount} queued DM(s) to ${friend?.name || secret.slice(-4)}`);
+    refreshFriendUIIfOpen(secret);
+  }
+}
+
+function reannounceOfflineFriends() {
+  if (!navigator.onLine) return;
+  const scopeKey = getActiveFriendScopeKey();
+  const friends = loadWatchPartyFriends(scopeKey);
+  if (!friends.length) return;
+  if (friends.some(f => !friendRooms.has(f.secret))) {
+    syncFriendRooms();
+    return;
+  }
+  for (const [, slot] of friendRooms.entries()) {
+    if (slot.verifiedPeers.size > 0) continue;
+    slot.checkExistingPeers?.();
+    slot.sendMyHello?.();
+  }
+}
+
 async function syncFriendRooms(forceReconnect = false) {
   if (!navigator.onLine) return;
   const scopeKey = getActiveFriendScopeKey();
@@ -14504,10 +14568,13 @@ async function syncFriendRooms(forceReconnect = false) {
     if (friendRooms.has(friend.secret)) continue;
     try {
       const room = joinRoomFn({ appId: PARTY_APP_ID, identity: "none" }, `vfriend_${friend.secret}`);
+      const secTail = String(friend.secret || "").slice(-4);
       const slot = {
         room,
         sendDm: null,
         sendHello: null,
+        sendMyHello: null,
+        checkExistingPeers: null,
         peers: new Set(),
         verifiedPeers: new Set(),
         selfId: "",
@@ -14515,8 +14582,7 @@ async function syncFriendRooms(forceReconnect = false) {
         myFriendSelfId
       };
       friendRooms.set(friend.secret, slot);
-
-      room.getSelf?.().then(s => { slot.selfId = s?.userId || s?.peerId || ""; }).catch(() => {});
+      appendPartyLog("FRIENDS", `Joined channel for ${friend.name} (sec=…${secTail} makeAction=${typeof room.makeAction === "function"} makeState=${typeof room.makeState === "function"})`);
 
       const handleHello = (data, peerId) => {
         if (!data || typeof data !== "object") return;
@@ -14545,6 +14611,7 @@ async function syncFriendRooms(forceReconnect = false) {
           updateWatchPartyFriendsBadge();
           refreshFriendUIIfOpen(friend.secret);
         }
+        flushPendingFriendMessages(friend.secret, slot);
       };
 
       const seenDmIds = new Set();
@@ -14552,7 +14619,8 @@ async function syncFriendRooms(forceReconnect = false) {
         if (!data || typeof data !== "object") return;
         if (data.deviceId && data.deviceId === getPartyDeviceId()) return;
         if (data.friendSelfId && data.friendSelfId === myFriendSelfId) return;
-        if (data.ts && Math.abs(Date.now() - Number(data.ts)) > 30000) return;
+        const maxAgeMs = data.queued ? (7 * 24 * 60 * 60 * 1000) : 30000;
+        if (data.ts && Math.abs(Date.now() - Number(data.ts)) > maxAgeMs) return;
         const dmKey = String(data.id || `${data.type || ""}_${data.ts || 0}_${data.text || data.roomCode || ""}`);
         if (seenDmIds.has(dmKey)) return;
         seenDmIds.add(dmKey);
@@ -14560,8 +14628,15 @@ async function syncFriendRooms(forceReconnect = false) {
           const firstKey = seenDmIds.values().next().value;
           seenDmIds.delete(firstKey);
         }
+        if (data.id && getFriendMessagesForSecret(friend.secret, scopeKey).some(m => m && m.id === data.id)) return;
         const pid = String(peerId || data.senderId || "");
+        const wasOnline = slot.verifiedPeers.size > 0;
         if (pid) slot.verifiedPeers.add(pid);
+        if (!wasOnline && slot.verifiedPeers.size > 0) {
+          appendPartyLog("FRIENDS", `${friend.name} verified ONLINE via DM (peer=${pid})`);
+          updateWatchPartyFriendsBadge();
+          flushPendingFriendMessages(friend.secret, slot);
+        }
         handleIncomingFriendDm(friend.secret, data);
       };
 
@@ -14587,33 +14662,66 @@ async function syncFriendRooms(forceReconnect = false) {
         });
       };
 
-      let sendHelloFn = null;
-      if (typeof room.makeState === "function") {
-        const helloState = room.makeState("fhello", {});
-        helloState.onChange(processHelloState);
-        processHelloState(helloState.get?.());
-        sendHelloFn = payload => {
-          try {
-            const prev = helloState.get?.();
-            const base = (prev && typeof prev === "object" && !prev.friendSelfId && !prev.peerId) ? prev : {};
-            helloState.set({ ...base, [myFriendSelfId]: payload });
-          } catch (e) {}
-        };
-
-        const dmState = room.makeState("dm", {});
-        dmState.onChange(processDmState);
-        slot.sendDm = payload => {
-          try {
-            const prev = dmState.get?.();
-            const base = (prev && typeof prev === "object" && !prev.type && !prev.text && !prev.roomCode) ? prev : {};
-            dmState.set({ ...base, [myFriendSelfId]: payload });
-          } catch (e) {}
-        };
+      let actionSendHello = null;
+      let actionSendDm = null;
+      if (typeof room.makeAction === "function") {
+        try {
+          const [sHello, onHello] = room.makeAction("fhello");
+          actionSendHello = sHello;
+          onHello((data, peerId) => handleHello(data, extractTrysteroPeerId(peerId)));
+        } catch (e) {}
+        try {
+          const [sDm, onDm] = room.makeAction("fdm");
+          actionSendDm = sDm;
+          onDm((data, peerId) => handleDm(data, extractTrysteroPeerId(peerId)));
+        } catch (e) {}
       }
+
+      let stateSendHello = null;
+      let stateSendDm = null;
+      if (typeof room.makeState === "function") {
+        try {
+          const helloState = room.makeState("fhello", {});
+          helloState.onChange(processHelloState);
+          processHelloState(helloState.get?.());
+          stateSendHello = payload => {
+            try {
+              const prev = helloState.get?.();
+              const base = (prev && typeof prev === "object" && !prev.friendSelfId && !prev.peerId) ? prev : {};
+              helloState.set({ ...base, [myFriendSelfId]: payload });
+            } catch (e) {}
+          };
+        } catch (e) {}
+
+        try {
+          const dmState = room.makeState("dm", {});
+          dmState.onChange(processDmState);
+          stateSendDm = payload => {
+            try {
+              const prev = dmState.get?.();
+              const base = (prev && typeof prev === "object" && !prev.type && !prev.text && !prev.roomCode) ? prev : {};
+              dmState.set({ ...base, [myFriendSelfId]: payload });
+            } catch (e) {}
+          };
+        } catch (e) {}
+      }
+
+      const sendHelloFn = (payload, targetPid = null) => {
+        if (actionSendHello) {
+          try { actionSendHello(payload, targetPid || undefined); } catch (e) {}
+        }
+        if (stateSendHello) stateSendHello(payload);
+      };
+
+      slot.sendDm = (payload, targetPids = null) => {
+        if (actionSendDm) {
+          try { actionSendDm(payload, (Array.isArray(targetPids) && targetPids.length) ? targetPids : undefined); } catch (e) {}
+        }
+        if (stateSendDm) stateSendDm(payload);
+      };
 
       slot.sendHello = sendHelloFn;
       const sendMyHello = (targetPid = null) => {
-        if (!sendHelloFn) return;
         sendHelloFn({
           peerId: slot.selfId || "",
           friendSelfId: myFriendSelfId,
@@ -14622,22 +14730,58 @@ async function syncFriendRooms(forceReconnect = false) {
           ts: Date.now()
         }, targetPid);
       };
+      slot.sendMyHello = sendMyHello;
+
+      const checkExistingPeers = () => {
+        if (typeof room.getPeers !== "function") return;
+        try {
+          const rawPeers = room.getPeers();
+          const handlePeerMap = pMap => {
+            if (!pMap || typeof pMap !== "object") return;
+            const ids = Array.isArray(pMap) ? pMap.map(extractTrysteroPeerId) : Object.keys(pMap);
+            ids.forEach(pid => {
+              if (!pid || pid === slot.selfId) return;
+              if (!slot.peers.has(pid)) {
+                slot.peers.add(pid);
+                appendPartyLog("FRIENDS", `Found existing peer in ${friend.name}'s channel (peer=${pid})`);
+              }
+              if (!slot.verifiedPeers.has(pid)) sendMyHello(pid);
+            });
+          };
+          if (typeof rawPeers?.then === "function") rawPeers.then(handlePeerMap).catch(() => {});
+          else handlePeerMap(rawPeers);
+        } catch (e) {}
+      };
+      slot.checkExistingPeers = checkExistingPeers;
 
       room.getSelf?.().then(s => {
         slot.selfId = s?.userId || s?.peerId || "";
         sendMyHello();
+        checkExistingPeers();
       }).catch(() => {});
+      setTimeout(() => {
+        if (friendRooms.get(friend.secret) === slot && slot.verifiedPeers.size === 0) {
+          checkExistingPeers();
+          sendMyHello();
+        }
+      }, 950);
 
       room.onUserJoin(rawPid => {
         const pid = extractTrysteroPeerId(rawPid);
         if (!pid || pid === slot.selfId) return;
         slot.peers.add(pid);
+        appendPartyLog("FRIENDS", `onUserJoin ${friend.name} (peer=${pid} sec=…${secTail})`);
         sendMyHello(pid);
         setTimeout(() => {
           if (friendRooms.get(friend.secret) === slot && slot.peers.has(pid) && !slot.verifiedPeers.has(pid)) {
             sendMyHello(pid);
           }
-        }, 650);
+        }, 450);
+        setTimeout(() => {
+          if (friendRooms.get(friend.secret) === slot && slot.peers.has(pid) && !slot.verifiedPeers.has(pid)) {
+            sendMyHello(pid);
+          }
+        }, 1400);
       });
 
       room.onUserLeave(rawPid => {
@@ -14656,6 +14800,7 @@ async function syncFriendRooms(forceReconnect = false) {
         }
       });
     } catch (e) {
+      appendPartyLog("ERR", `Friend channel join failed (${friend.name}): ${e?.message || e}`);
       console.warn("[Friends] Could not join friend channel:", e?.message || e);
     }
   }
@@ -14985,11 +15130,13 @@ function sendDirectMessageToFriend(secret, text) {
     text: clean,
     ts: Date.now()
   };
-  appendFriendMessage(secret, { id: payload.id, from: "me", name: myName, text: clean, ts: payload.ts });
-  if (slot?.sendDm && slot.verifiedPeers.size > 0) {
+  const isLive = Boolean(slot?.sendDm && slot.verifiedPeers.size > 0);
+  appendFriendMessage(secret, { id: payload.id, from: "me", name: myName, text: clean, ts: payload.ts, ...(isLive ? {} : { pending: true }) });
+  if (isLive) {
     try { slot.sendDm(payload, Array.from(slot.verifiedPeers)); } catch (e) {}
   } else {
-    showToast(`${friend.name} is currently offline — message saved locally.`, 2800);
+    appendPartyLog("FRIENDS", `Queued offline DM for ${friend.name}`);
+    showToast(`${friend.name} is offline — queued until both are online.`, 2800);
   }
   return true;
 }
@@ -15113,6 +15260,7 @@ function openFriendChatSheet(secret) {
   updateWatchPartyFriendsBadge();
 
   const online = isFriendOnline(secret);
+  if (!online && navigator.onLine) reannounceOfflineFriends();
   openSheet(friend.name, "", { backLabel: "Back", onBack: () => { activeFriendChatSecret = ""; openWatchPartySheet(); } });
   const body = document.getElementById("sheetBody");
   body.innerHTML = "";
@@ -15141,7 +15289,7 @@ function openFriendChatSheet(secret) {
       const mine = m.from === "me";
       const bubble = document.createElement("div");
       bubble.style.cssText = `align-self:${mine ? "flex-end" : "flex-start"}; max-width:85%; background:${mine ? "rgba(99,102,241,0.3)" : "rgba(255,255,255,0.07)"}; border:1px solid ${mine ? "rgba(167,139,250,0.4)" : "var(--border)"}; border-radius:12px; padding:8px 11px; font-size:0.83rem; color:#f1f5f9;`;
-      bubble.innerHTML = `<div>${escHtml(m.text)}</div>`;
+      bubble.innerHTML = `<div>${escHtml(m.text)}</div>${mine && m.pending ? `<div style="font-size:0.68rem; color:var(--muted); margin-top:3px;">Pending · sends when online</div>` : ""}`;
       if (m.inviteCode && !mine) {
         const jBtn = document.createElement("button");
         jBtn.type = "button";
