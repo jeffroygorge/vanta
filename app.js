@@ -7,7 +7,7 @@ if (typeof Promise.withResolvers !== "function") {
   };
 }
 
-const APP_VERSION = "v0.4.23";
+const APP_VERSION = "v0.4.24";
 
 // --- Persistent Crash Log Ring Buffer (survives iOS Jetsam reloads) ---
 const CRASH_LOG_KEY = "vanta_crash_log";
@@ -1004,7 +1004,7 @@ async function resumePartialDownload(videoId) {
     rec.fallbackSizeText || "",
     rec.showTitle || "",
     rec.mediaType || "",
-    { resumeFrom: startOffset, knownTotal: rec.total || 0, isMkv: Boolean(rec.isMkv), sourceUrl: rec.sourceUrl || "", opfsFile: rec.opfsFile || "", allowReplace: true }
+    { resumeFrom: startOffset, knownTotal: rec.total || 0, isMkv: Boolean(rec.isMkv), sourceUrl: rec.sourceUrl || "", opfsFile: rec.opfsFile || "", episodeName: rec.episodeName || "", allowReplace: true }
   );
 }
 
@@ -4031,29 +4031,7 @@ function renderLibraryTab() {
   }
 
   items.forEach(item => {
-    const wrap = document.createElement("div");
-    wrap.className = "lib-card-wrap";
-    wrap.appendChild(createPosterCard(item, false, true));
-
-    const footer = document.createElement("div");
-    footer.className = "lib-card-footer";
-    footer.innerHTML = `
-      <div class="lib-card-title">${escHtml(item.name || "")}</div>
-      <button class="lib-more-btn" aria-label="More">
-        <svg width="16" height="16" viewBox="0 0 24 24" fill="currentColor">
-          <circle cx="12" cy="5" r="2"></circle>
-          <circle cx="12" cy="12" r="2"></circle>
-          <circle cx="12" cy="19" r="2"></circle>
-        </svg>
-      </button>
-    `;
-    footer.querySelector(".lib-more-btn").onclick = e => {
-      e.stopPropagation();
-      openLibraryItemMenu(item);
-    };
-
-    wrap.appendChild(footer);
-    grid.appendChild(wrap);
+    grid.appendChild(createPosterCard(item, false, true));
   });
 }
 
@@ -5693,7 +5671,7 @@ function renderEpisodes(seasonNum) {
 
     row.querySelector(".ep-dl-icon").onclick = e => {
       e.stopPropagation();
-      openDownloadPicker("series", videoId, `${currentDetailMeta.name} (${ep.season}×${ep.episode})`, currentDetailMeta.poster || ep.thumbnail, currentDetailMeta.name);
+      openDownloadPicker("series", videoId, `${currentDetailMeta.name} (${ep.season}×${ep.episode})`, currentDetailMeta.poster || ep.thumbnail, currentDetailMeta.name, epName);
     };
 
     let epHoldTimer = null, epHoldTriggered = false, epStartX = 0, epStartY = 0;
@@ -5778,7 +5756,7 @@ function openEpisodeContextMenu(ep, videoId, displayTitle, seasonNum, rowEl) {
 
   addAction("Download Episode", () => {
     closeCwPopover();
-    openDownloadPicker("series", videoId, `${currentDetailMeta.name} (${ep.season}×${ep.episode})`, currentDetailMeta.poster || ep.thumbnail, currentDetailMeta.name);
+    openDownloadPicker("series", videoId, `${currentDetailMeta.name} (${ep.season}×${ep.episode})`, currentDetailMeta.poster || ep.thumbnail, currentDetailMeta.name, displayTitle);
   });
 
   const rect = rowEl.getBoundingClientRect();
@@ -5831,7 +5809,8 @@ function downloadCurrentDetailPrimary() {
   if (!target?.ep) return;
   const ep = target.ep;
   const videoId = ep.id || `${currentDetailMeta._id}:${ep.season}:${ep.episode}`;
-  openDownloadPicker("series", videoId, `${currentDetailMeta.name} (${ep.season}×${ep.episode})`, currentDetailMeta.poster || ep.thumbnail, currentDetailMeta.name);
+  const epName = ep.name || ep.title || `Episode ${ep.episode}`;
+  openDownloadPicker("series", videoId, `${currentDetailMeta.name} (${ep.season}×${ep.episode})`, currentDetailMeta.poster || ep.thumbnail, currentDetailMeta.name, epName);
 }
 
 function closeDetail() {
@@ -6329,7 +6308,7 @@ function rankStreams(streams, isLive = false, preferredSig = null, mediaType = "
   const prefSize = localStorage.getItem("vanta_stream_size") || "balanced";
   const prefLang = getPreferredAudioLang();
 
-  const uncachedRe = /(⏳|⬇|uncached|not cached|caching to debrid|\[(?:tb|rd|ad|pm|dl|ed|oc) download\]|\bdownload\b)/i;
+  const uncachedRe = /(⏳|⬇|☁️?|📥|💤|❌|✖|🧲|uncached|not cached|caching to debrid|\[(?:tb|rd|ad|pm|dl|ed|oc) download\]|\bdownload\b)/i;
   const cachedRe = /(⚡|✅|(?:tb|rd|ad|pm|dl|ed|oc)\+|instant|cached)/i;
   const prefLangObj = LANGUAGE_LIST.find(l => l.code === prefLang);
   const multiLangRe = /(\bmulti\b|\bdual[\s.-]?audio\b|\bdual\b)/i;
@@ -6355,7 +6334,7 @@ function rankStreams(streams, isLive = false, preferredSig = null, mediaType = "
     if (isLive) {
       if (isHls) score += 120;
     } else {
-      if (isUncached) score -= 600;
+      if (isUncached) score -= 900;
       if (isCached) score += 100;
 
       // Preferred Resolution takes top priority among cached, playable streams
@@ -6585,6 +6564,8 @@ function openSheet(title, html, opts = {}) {
 let dlPreviewMkvPlayer = null;
 let dlPreviewAbortCtrl = null;
 let dlPreviewAttemptId = 0;
+let dlPickerAbortCtrl = null;
+let dlPickerToken = 0;
 
 async function destroyDownloadPreview() {
   dlPreviewAttemptId++;
@@ -6611,6 +6592,11 @@ function closeSheet() {
   sheetBackAction = null;
   sheetOpenedFromPlayerMenu = false;
   activeFriendChatSecret = "";
+  dlPickerToken++;
+  if (dlPickerAbortCtrl) {
+    try { dlPickerAbortCtrl.abort(); } catch (e) {}
+    dlPickerAbortCtrl = null;
+  }
   destroyDownloadPreview();
   const backdrop = document.getElementById("bottomSheet");
   const sheet = backdrop.querySelector(".sheet");
@@ -6853,71 +6839,27 @@ function initDownloadToastSwipe() {
 }
 
 // --- Disk-Backed Downloader (Cloudflare Proxy + OPFS + Live Cancel + Show Grouping) ---
-async function openDownloadPicker(type, videoId, title, poster, showTitle = "") {
+async function openDownloadPicker(type, videoId, title, poster, showTitle = "", episodeName = "") {
   if (!getEffectiveStreamAddons(false).length) {
     openSheet("Download", `<p style="color:var(--muted);">Sign in under Settings or add a Vanta custom stream add-on first.</p>`);
     return;
   }
 
+  if (dlPickerAbortCtrl) {
+    try { dlPickerAbortCtrl.abort(); } catch (e) {}
+  }
+  const pickerCtrl = new AbortController();
+  dlPickerAbortCtrl = pickerCtrl;
+  const myPickerToken = ++dlPickerToken;
+
   openSheet(`Download — ${title}`, `<p style="color:var(--muted);">Finding cached streams...</p>`, { tall: true });
-  const streams = await fetchAndProcessStreams(type, videoId, false);
-  const cachedOrDirect = streams.filter(s => !s._isUncached && (!s._isConfirmedMkv || isMkvWasmSupported()));
-  const pool = cachedOrDirect.length ? cachedOrDirect : streams;
 
-  if (!pool.length) {
-    openSheet(`Download — ${title}`, `<p style="color:var(--muted);">No downloadable streams found.</p>`, { tall: true });
-    return;
-  }
-
-  const withSize = pool.filter(s => s._sizeBytes > 0).sort((a, b) => a._sizeBytes - b._sizeBytes);
-  const withoutSize = pool.filter(s => !(s._sizeBytes > 0));
-  const bySize = [...withSize, ...withoutSize];
-
-  // Build up to 3 distinct Quick Picks: Data Saver, Balanced, Best Quality
-  const quickPicks = [];
-  const pickedUrls = new Set();
-  const addPick = (badge, stream) => {
-    if (!stream || pickedUrls.has(stream.url)) return;
-    pickedUrls.add(stream.url);
-    quickPicks.push({ badge, stream });
-  };
-
-  if (withSize.length) {
-    const minReasonable = type === "series" ? 150 * 1048576 : 450 * 1048576;
-    const saverPick = withSize.find(s => s._sizeBytes >= minReasonable) || withSize[0];
-    addPick("Data Saver", saverPick);
-
-    const targetBal = type === "series" ? 1.5 * 1073741824 : 4.0 * 1073741824;
-    const balCandidates = withSize.filter(s => !pickedUrls.has(s.url));
-    if (balCandidates.length) {
-      balCandidates.sort((a, b) => Math.abs(a._sizeBytes - targetBal) - Math.abs(b._sizeBytes - targetBal));
-      addPick("Balanced", balCandidates[0]);
-    }
-
-    const maxPracticalBytes = type === "series" ? 5 * 1073741824 : 15 * 1073741824;
-    const bestCandidates = pool.filter(s => !pickedUrls.has(s.url));
-    const practicalBest = bestCandidates.filter(s => s._sizeBytes > 0 && s._sizeBytes <= maxPracticalBytes);
-    const resRank = r => r === "2160P" || r === "4K" ? 3 : r === "1080P" ? 2 : r === "720P" ? 1 : 0;
-    if (practicalBest.length) {
-      practicalBest.sort((a, b) => {
-        const rd = resRank(b._resText) - resRank(a._resText);
-        if (rd !== 0) return rd;
-        return (b._sizeBytes || 0) - (a._sizeBytes || 0);
-      });
-      addPick("Best Quality", practicalBest[0]);
-    } else if (bestCandidates.length) {
-      // If every remaining stream exceeds the practical cap, pick the smallest one rather than an 80 GB remux
-      const sizedFallback = bestCandidates.filter(s => s._sizeBytes > 0).sort((a, b) => a._sizeBytes - b._sizeBytes);
-      addPick("Best Quality", sizedFallback[0] || bestCandidates[0]);
-    }
-  } else {
-    pool.slice(0, 3).forEach((s, i) => addPick(["Quick Pick 1", "Quick Pick 2", "Quick Pick 3"][i], s));
-  }
-
-  const rest = bySize.filter(s => !pickedUrls.has(s.url));
   const dlLoc = getDownloadLocation();
   const body = document.getElementById("sheetBody");
-  body.innerHTML = "";
+  let shellMounted = false;
+  let allRawStreams = [];
+  let userChangedCachedFilter = false;
+  const dlFilters = { cached: "cached", res: "all", size: "all", lang: "all", sort: "small" };
 
   // Sticky 16:9 Vanta-styled mini preview player + audio/subtitle download readout
   const previewBox = document.createElement("div");
@@ -6955,7 +6897,6 @@ async function openDownloadPicker(type, videoId, title, poster, showTitle = "") 
     body.querySelectorAll(".dl-preview-btn.active").forEach(b => b.classList.remove("active"));
     destroyDownloadPreview();
   };
-  body.appendChild(previewBox);
 
   const pvVidEl = previewBox.querySelector("#dlPreviewVideo");
   const pvStageEl = previewBox.querySelector("#dlPreviewStage");
@@ -7077,7 +7018,8 @@ async function openDownloadPicker(type, videoId, title, poster, showTitle = "") 
       startInAppDownload(s.url, videoId, title, poster, s._sizeText, showTitle, type, {
         isMkv,
         knownTotal: s._sizeBytes || s.behaviorHints?.videoSize || 0,
-        sourceUrl: s.url
+        sourceUrl: s.url,
+        episodeName
       });
     }
   };
@@ -7249,20 +7191,95 @@ async function openDownloadPicker(type, videoId, title, poster, showTitle = "") 
         startInAppDownload(s.url, videoId, title, poster, s._sizeText, showTitle, type, {
           isMkv,
           knownTotal: s._sizeBytes || s.behaviorHints?.videoSize || 0,
-          sourceUrl: s.url
+          sourceUrl: s.url,
+          episodeName
         });
       }
     };
     parentEl.appendChild(btn);
   };
 
-  // Stream filter bar (Resolution, Size, Language, Sort) matching Show Streams
-  const dlFilters = { res: "all", size: "all", lang: "all", sort: "small" };
-  const { indexed: dlIndexed } = getIndexedFilteredStreams(pool, dlFilters);
+  const filterRowHost = document.createElement("div");
+  const statusBanner = document.createElement("div");
+  statusBanner.style.cssText = "font-size:0.74rem; color:var(--muted); margin:0 2px 8px;";
   const resultsContainer = document.createElement("div");
+
+  const getActivePool = () => {
+    const playable = allRawStreams.filter(s => !s._isConfirmedMkv || isMkvWasmSupported());
+    const basePool = playable.length ? playable : allRawStreams;
+    const cachedPool = basePool.filter(s => s._isCached && !s._isUncached);
+    if (!userChangedCachedFilter) {
+      dlFilters.cached = cachedPool.length > 0 ? "cached" : "all";
+    }
+    if (dlFilters.cached === "cached" && cachedPool.length > 0) {
+      return { basePool, cachedPool, pool: cachedPool };
+    }
+    return { basePool, cachedPool, pool: basePool };
+  };
+
+  const buildQuickPicksAndRest = pool => {
+    const nonUncached = pool.filter(s => !s._isUncached);
+    const pickSource = nonUncached.length ? nonUncached : pool;
+    const cachedPreferred = pickSource.filter(s => s._isCached);
+    const qpPool = cachedPreferred.length >= 3 ? cachedPreferred : pickSource;
+
+    const sortBySizeCachedFirst = arr => arr.slice().sort((a, b) => {
+      const uDiff = (a._isUncached ? 1 : 0) - (b._isUncached ? 1 : 0);
+      if (uDiff !== 0) return uDiff;
+      const cDiff = (b._isCached ? 1 : 0) - (a._isCached ? 1 : 0);
+      if (cDiff !== 0) return cDiff;
+      return (a._sizeBytes || Number.MAX_SAFE_INTEGER) - (b._sizeBytes || Number.MAX_SAFE_INTEGER);
+    });
+
+    const qpWithSize = qpPool.filter(s => s._sizeBytes > 0).sort((a, b) => a._sizeBytes - b._sizeBytes);
+    const quickPicks = [];
+    const pickedUrls = new Set();
+    const addPick = (badge, stream) => {
+      if (!stream || pickedUrls.has(stream.url)) return;
+      pickedUrls.add(stream.url);
+      quickPicks.push({ badge, stream });
+    };
+
+    if (qpWithSize.length) {
+      const minReasonable = type === "series" ? 150 * 1048576 : 450 * 1048576;
+      const saverPick = qpWithSize.find(s => s._sizeBytes >= minReasonable) || qpWithSize[0];
+      addPick("Data Saver", saverPick);
+
+      const targetBal = type === "series" ? 1.5 * 1073741824 : 4.0 * 1073741824;
+      const balCandidates = qpWithSize.filter(s => !pickedUrls.has(s.url));
+      if (balCandidates.length) {
+        balCandidates.sort((a, b) => Math.abs(a._sizeBytes - targetBal) - Math.abs(b._sizeBytes - targetBal));
+        addPick("Balanced", balCandidates[0]);
+      }
+
+      const maxPracticalBytes = type === "series" ? 5 * 1073741824 : 15 * 1073741824;
+      const bestCandidates = qpPool.filter(s => !pickedUrls.has(s.url));
+      const practicalBest = bestCandidates.filter(s => s._sizeBytes > 0 && s._sizeBytes <= maxPracticalBytes);
+      const resRank = r => r === "2160P" || r === "4K" ? 3 : r === "1080P" ? 2 : r === "720P" ? 1 : 0;
+      if (practicalBest.length) {
+        practicalBest.sort((a, b) => {
+          const rd = resRank(b._resText) - resRank(a._resText);
+          if (rd !== 0) return rd;
+          return (b._sizeBytes || 0) - (a._sizeBytes || 0);
+        });
+        addPick("Best Quality", practicalBest[0]);
+      } else if (bestCandidates.length) {
+        const sizedFallback = bestCandidates.filter(s => s._sizeBytes > 0).sort((a, b) => a._sizeBytes - b._sizeBytes);
+        addPick("Best Quality", sizedFallback[0] || bestCandidates[0]);
+      }
+    } else {
+      qpPool.slice(0, 3).forEach((s, i) => addPick(["Quick Pick 1", "Quick Pick 2", "Quick Pick 3"][i], s));
+    }
+
+    const bySize = sortBySizeCachedFirst(pool);
+    const rest = bySize.filter(s => !pickedUrls.has(s.url));
+    return { quickPicks, rest };
+  };
 
   const renderDownloadLists = () => {
     resultsContainer.innerHTML = "";
+    const { pool } = getActivePool();
+    const { quickPicks, rest } = buildQuickPicksAndRest(pool);
     const usingFilters = dlFilters.res !== "all" || dlFilters.size !== "all" || dlFilters.lang !== "all" || dlFilters.sort !== "small";
 
     if (!usingFilters) {
@@ -7276,7 +7293,9 @@ async function openDownloadPicker(type, videoId, title, poster, showTitle = "") 
       if (rest.length) {
         const lbl2 = document.createElement("div");
         lbl2.className = "pm-section-label";
-        lbl2.textContent = `All Streams — Smallest First (${rest.length})`;
+        lbl2.textContent = dlFilters.cached === "cached"
+          ? `Cached Streams — Smallest First (${rest.length})`
+          : `All Streams — Cached First (${rest.length})`;
         resultsContainer.appendChild(lbl2);
 
         const PAGE_SIZE = 25;
@@ -7310,12 +7329,19 @@ async function openDownloadPicker(type, videoId, title, poster, showTitle = "") 
     }
 
     const { filtered } = getIndexedFilteredStreams(pool, dlFilters);
+    const ordered = dlFilters.cached === "all"
+      ? filtered.slice().sort((a, b) => {
+          const uDiff = (a.s._isUncached ? 1 : 0) - (b.s._isUncached ? 1 : 0);
+          if (uDiff !== 0) return uDiff;
+          return 0;
+        })
+      : filtered;
     const lbl = document.createElement("div");
     lbl.className = "pm-section-label";
-    lbl.textContent = `Matching Streams (${filtered.length})`;
+    lbl.textContent = `Matching Streams (${ordered.length})`;
     resultsContainer.appendChild(lbl);
 
-    if (!filtered.length) {
+    if (!ordered.length) {
       const empty = document.createElement("p");
       empty.style.cssText = "color:var(--muted); font-size:0.84rem; margin:8px 2px;";
       empty.textContent = "No streams match these filters.";
@@ -7334,12 +7360,12 @@ async function openDownloadPicker(type, videoId, title, poster, showTitle = "") 
     resultsContainer.appendChild(moreBtn);
 
     const renderNextBatch = () => {
-      const nextEnd = Math.min(filtered.length, renderedCount + PAGE_SIZE);
+      const nextEnd = Math.min(ordered.length, renderedCount + PAGE_SIZE);
       for (let i = renderedCount; i < nextEnd; i++) {
-        renderStreamBtn(filtered[i].s, "", listWrap);
+        renderStreamBtn(ordered[i].s, "", listWrap);
       }
       renderedCount = nextEnd;
-      const remaining = filtered.length - renderedCount;
+      const remaining = ordered.length - renderedCount;
       if (remaining > 0) {
         moreBtn.textContent = `Show More (${remaining} remaining)`;
         moreBtn.classList.remove("hidden");
@@ -7351,11 +7377,16 @@ async function openDownloadPicker(type, videoId, title, poster, showTitle = "") 
     renderNextBatch();
   };
 
-  if (pool.length > 1) {
+  const renderFilterBar = () => {
+    filterRowHost.innerHTML = "";
+    const { basePool, cachedPool, pool } = getActivePool();
+    if (basePool.length <= 1 && !cachedPool.length) return;
+
+    const { indexed: dlIndexed } = getIndexedFilteredStreams(pool, dlFilters);
     const filterRow = document.createElement("div");
     filterRow.className = "stream-filter-row";
 
-    const makeDlSelect = (options, initialVal, onChange) => {
+    const makeDlSelect = (options, initialVal, onChange, forceActive = false) => {
       const sel = document.createElement("select");
       sel.className = "stream-filter-select";
       options.forEach(([val, label]) => {
@@ -7365,32 +7396,54 @@ async function openDownloadPicker(type, videoId, title, poster, showTitle = "") 
         sel.appendChild(opt);
       });
       if (options.some(([val]) => val === initialVal)) sel.value = initialVal;
-      sel.classList.toggle("is-active", sel.value !== options[0][0]);
+      sel.classList.toggle("is-active", forceActive || sel.value !== options[0][0]);
       sel.onchange = () => {
-        sel.classList.toggle("is-active", sel.value !== options[0][0]);
+        sel.classList.toggle("is-active", forceActive ? sel.value === options[0][0] : sel.value !== options[0][0]);
         onChange(sel.value);
       };
       return sel;
     };
 
+    if (cachedPool.length > 0 && basePool.length > cachedPool.length) {
+      const cachedSel = makeDlSelect(
+        [["cached", `Cached Only (${cachedPool.length})`], ["all", `All Sources (${basePool.length})`]],
+        dlFilters.cached,
+        v => {
+          userChangedCachedFilter = true;
+          dlFilters.cached = v;
+          renderFilterBar();
+          renderDownloadLists();
+        },
+        true
+      );
+      cachedSel.classList.toggle("is-active", dlFilters.cached === "cached");
+      filterRow.appendChild(cachedSel);
+    }
+
     const resOrder = ["4K", "1080p", "720p", "480p", "Other"];
     const presentRes = resOrder.filter(r => dlIndexed.some(x => x.resBucket === r));
     if (presentRes.length > 1) {
+      if (dlFilters.res !== "all" && !presentRes.includes(dlFilters.res)) dlFilters.res = "all";
       filterRow.appendChild(makeDlSelect(
         [["all", "Res: All"], ...presentRes.map(r => [r, r])],
         dlFilters.res,
         v => { dlFilters.res = v; renderDownloadLists(); }
       ));
+    } else {
+      dlFilters.res = "all";
     }
 
     const sizeDefs = [["lt2", "< 2 GB"], ["2to6", "2–6 GB"], ["6to15", "6–15 GB"], ["15plus", "15 GB+"]];
     const presentSizes = sizeDefs.filter(([k]) => dlIndexed.some(x => x.sizeBucket === k));
     if (presentSizes.length > 1) {
+      if (dlFilters.size !== "all" && !presentSizes.some(([k]) => k === dlFilters.size)) dlFilters.size = "all";
       filterRow.appendChild(makeDlSelect(
         [["all", "Size: Any"], ...presentSizes],
         dlFilters.size,
         v => { dlFilters.size = v; renderDownloadLists(); }
       ));
+    } else {
+      dlFilters.size = "all";
     }
 
     const langOpts = [];
@@ -7399,11 +7452,14 @@ async function openDownloadPicker(type, videoId, title, poster, showTitle = "") 
       if (l.streamRe && dlIndexed.some(x => x.langs.has(l.code))) langOpts.push([l.code, l.name]);
     }
     if (langOpts.length > 0) {
+      if (dlFilters.lang !== "all" && !langOpts.some(([k]) => k === dlFilters.lang)) dlFilters.lang = "all";
       filterRow.appendChild(makeDlSelect(
         [["all", "Lang: All"], ...langOpts],
         dlFilters.lang,
         v => { dlFilters.lang = v; renderDownloadLists(); }
       ));
+    } else {
+      dlFilters.lang = "all";
     }
 
     const hasSizes = dlIndexed.some(x => (x.s._sizeBytes || 0) > 0);
@@ -7415,11 +7471,55 @@ async function openDownloadPicker(type, videoId, title, poster, showTitle = "") 
       ));
     }
 
-    if (filterRow.children.length) body.appendChild(filterRow);
-  }
+    if (filterRow.children.length) filterRowHost.appendChild(filterRow);
+  };
 
-  body.appendChild(resultsContainer);
-  renderDownloadLists();
+  const applyStreamsUpdate = (rawList, isFinal = false) => {
+    if (myPickerToken !== dlPickerToken || pickerCtrl.signal.aborted) return;
+    allRawStreams = Array.isArray(rawList) ? rawList : [];
+
+    if (!allRawStreams.length) {
+      if (isFinal) {
+        body.innerHTML = `<p style="color:var(--muted);">No downloadable streams found.</p>`;
+      }
+      return;
+    }
+
+    if (!shellMounted) {
+      shellMounted = true;
+      body.innerHTML = "";
+      body.appendChild(previewBox);
+      body.appendChild(filterRowHost);
+      body.appendChild(statusBanner);
+      body.appendChild(resultsContainer);
+    }
+
+    if (isFinal) {
+      statusBanner.textContent = "";
+      statusBanner.classList.add("hidden");
+    } else {
+      statusBanner.textContent = "Checking remaining sources…";
+      statusBanner.classList.remove("hidden");
+    }
+
+    renderFilterBar();
+    renderDownloadLists();
+  };
+
+  let lateMerged = false;
+  const initialStreams = await fetchAndProcessStreams(
+    type,
+    videoId,
+    false,
+    null,
+    pickerCtrl.signal,
+    updatedList => {
+      lateMerged = true;
+      applyStreamsUpdate(updatedList, true);
+    }
+  );
+  if (myPickerToken !== dlPickerToken || pickerCtrl.signal.aborted) return;
+  applyStreamsUpdate(initialStreams, lateMerged || getEffectiveStreamAddons(false).length <= 1);
 }
 
 function removeFromDownloadQueue(videoId) {
@@ -8052,6 +8152,7 @@ async function startInAppDownload(url, videoId, title, poster, fallbackSizeText,
     : makeUniqueOpfsFilename(videoId, isMkv);
   const resumeFrom = Math.max(0, Number(resumeOpts?.resumeFrom || 0));
   const knownTotal = Math.max(0, Number(resumeOpts?.knownTotal || 0));
+  const episodeName = String(resumeOpts?.episodeName || "").trim();
   const originalSourceUrl = resumeOpts?.sourceUrl || url;
   let downloadUrl = url;
 
@@ -8292,7 +8393,7 @@ async function startInAppDownload(url, videoId, title, poster, fallbackSizeText,
         },
         onCheckpoint: (recBytes, totBytes, opfsName) => {
           savePartialDownloadRecord({
-            videoId, title, showTitle: showTitle || "", poster: poster || "",
+            videoId, title, showTitle: showTitle || "", episodeName, poster: poster || "",
             mediaType: mediaType || "", url: targetUrl, sourceUrl: originalSourceUrl, fallbackSizeText: fallbackSizeText || "",
             opfsFile: opfsName, isMkv, received: recBytes, total: totBytes, expired: false
           });
@@ -8301,7 +8402,7 @@ async function startInAppDownload(url, videoId, title, poster, fallbackSizeText,
         isPaused: () => Boolean(activeDownloads[videoId]?.paused)
       });
       return {
-        videoId, title, showTitle: showTitle || "", poster: poster || "",
+        videoId, title, showTitle: showTitle || "", episodeName, poster: poster || "",
         isMkv,
         sizeBytes: chunkedRes.sizeBytes,
         ...(chunkedRes.opfsFile ? { opfsFile: chunkedRes.opfsFile } : { blob: chunkedRes.blob }),
@@ -8384,7 +8485,7 @@ async function startInAppDownload(url, videoId, title, poster, fallbackSizeText,
         try {
           const opfsRes = await streamToOPFS(videoId, res, streamTotal, updateProgress, controller.signal, isMkv, safeName);
           savedRecord = {
-            videoId, title, showTitle: showTitle || "", poster: poster || "",
+            videoId, title, showTitle: showTitle || "", episodeName, poster: poster || "",
             isMkv,
             sizeBytes: opfsRes.sizeBytes, opfsFile: opfsRes.opfsFile,
             createdAt: Date.now()
@@ -8404,7 +8505,7 @@ async function startInAppDownload(url, videoId, title, poster, fallbackSizeText,
             updateProgress(received, streamTotal);
           }
           const blob = new Blob(chunks, { type: isMkv ? "video/x-matroska" : "video/mp4" });
-          savedRecord = { videoId, title, showTitle: showTitle || "", poster: poster || "", isMkv, sizeBytes: blob.size, blob, createdAt: Date.now() };
+          savedRecord = { videoId, title, showTitle: showTitle || "", episodeName, poster: poster || "", isMkv, sizeBytes: blob.size, blob, createdAt: Date.now() };
         }
       }
     }
@@ -8512,7 +8613,7 @@ async function startInAppDownload(url, videoId, title, poster, fallbackSizeText,
         console.warn(`[DL] Interrupted ${safeName} (status=${err.httpStatus || 0}, expired=${isExpired}, received=${formatBytes(err.partialBytes || resumeFrom) || "0"}): ${err?.message || err}`);
       }
       savePartialDownloadRecord({
-        videoId, title, showTitle: showTitle || "", poster: poster || "",
+        videoId, title, showTitle: showTitle || "", episodeName, poster: poster || "",
         mediaType: mediaType || "", url: downloadUrl, sourceUrl: originalSourceUrl, fallbackSizeText: fallbackSizeText || "",
         opfsFile: err.partialFile || safeName,
         isMkv,
@@ -8838,13 +8939,32 @@ async function renderDownloadsTab() {
         else expandedDownloadShows.delete(showName);
       };
 
+      const formatDropdownEpTitle = ep => {
+        const parts = String(ep.videoId || "").split(":");
+        let seTag = "";
+        let epNum = "";
+        if (parts.length >= 3 && /^\d+$/.test(parts[1]) && /^\d+$/.test(parts[2])) {
+          seTag = `${parts[1]}×${parts[2]}`;
+          epNum = parts[2];
+        } else {
+          const m = String(ep.title || "").match(/\((\d+)[×x](\d+)\)/i);
+          if (m) { seTag = `${m[1]}×${m[2]}`; epNum = m[2]; }
+        }
+        const cleanEpName = String(ep.episodeName || "").trim();
+        if (cleanEpName && cleanEpName.toLowerCase() !== String(showName || "").trim().toLowerCase()) {
+          return seTag ? `${cleanEpName} (${seTag})` : cleanEpName;
+        }
+        if (seTag && epNum) return `Episode ${epNum} (${seTag})`;
+        return ep.title || "";
+      };
+
       const body = groupEl.querySelector(".dl-group-body");
       eps.forEach(ep => {
         const epRow = document.createElement("div");
         epRow.className = "dl-ep-row";
         epRow.innerHTML = `
           <div class="dl-info">
-            <div class="dl-title" style="font-size:0.86rem;">${escHtml(ep.title)}</div>
+            <div class="dl-title" style="font-size:0.86rem;">${escHtml(formatDropdownEpTitle(ep))}</div>
             ${renderOfflineMeta(ep)}
           </div>
           <button class="dl-del-btn">Delete</button>
@@ -10615,9 +10735,13 @@ function openUnifiedPlayerMenu() {
           downloadInVlc(currentPlayingStream.url);
         } else {
           const showName = playContext.type === "series" ? (playContext.item?.name || "") : "";
-          startInAppDownload(currentPlayingStream.url, playContext.videoId, playContext.title, playContext.item?.poster || "", currentStreamSizeText, showName, playContext.type, {
+          const epTag = playContext.type === "series" ? formatDownloadEpTag(playContext.videoId, playContext.title) : "";
+          const epNums = epTag.match(/^S(\d+)E(\d+)$/);
+          const dlTitle = (showName && epNums) ? `${showName} (${epNums[1]}×${epNums[2]})` : playContext.title;
+          startInAppDownload(currentPlayingStream.url, playContext.videoId, dlTitle, playContext.item?.poster || "", currentStreamSizeText, showName, playContext.type, {
             isMkv: Boolean(currentPlayingStream._isConfirmedMkv),
-            knownTotal: currentPlayingStream.behaviorHints?.videoSize || 0
+            knownTotal: currentPlayingStream.behaviorHints?.videoSize || 0,
+            episodeName: playContext.type === "series" ? (playContext.title || "") : ""
           });
         }
       });
