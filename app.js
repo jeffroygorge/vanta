@@ -7,7 +7,7 @@ if (typeof Promise.withResolvers !== "function") {
   };
 }
 
-const APP_VERSION = "v0.4.22";
+const APP_VERSION = "v0.4.23";
 
 // --- Persistent Crash Log Ring Buffer (survives iOS Jetsam reloads) ---
 const CRASH_LOG_KEY = "vanta_crash_log";
@@ -6573,6 +6573,7 @@ function openSheet(title, html, opts = {}) {
   clearTimeout(backdrop._closeTimer);
   if (sheet) {
     sheet.classList.remove("is-dragging");
+    sheet.classList.toggle("is-tall", Boolean(opts?.tall));
     sheet.style.transform = "";
     sheet.scrollTop = 0;
   }
@@ -6621,7 +6622,10 @@ function closeSheet() {
   syncBodyScrollLock();
   clearTimeout(backdrop._closeTimer);
   backdrop._closeTimer = setTimeout(() => {
-    if (!backdrop.classList.contains("is-open")) backdrop.classList.add("hidden");
+    if (!backdrop.classList.contains("is-open")) {
+      backdrop.classList.add("hidden");
+      if (sheet) sheet.classList.remove("is-tall");
+    }
   }, 280);
 }
 
@@ -6855,13 +6859,13 @@ async function openDownloadPicker(type, videoId, title, poster, showTitle = "") 
     return;
   }
 
-  openSheet(`Download — ${title}`, `<p style="color:var(--muted);">Finding cached streams...</p>`);
+  openSheet(`Download — ${title}`, `<p style="color:var(--muted);">Finding cached streams...</p>`, { tall: true });
   const streams = await fetchAndProcessStreams(type, videoId, false);
   const cachedOrDirect = streams.filter(s => !s._isUncached && (!s._isConfirmedMkv || isMkvWasmSupported()));
   const pool = cachedOrDirect.length ? cachedOrDirect : streams;
 
   if (!pool.length) {
-    openSheet(`Download — ${title}`, `<p style="color:var(--muted);">No downloadable streams found.</p>`);
+    openSheet(`Download — ${title}`, `<p style="color:var(--muted);">No downloadable streams found.</p>`, { tall: true });
     return;
   }
 
@@ -8801,6 +8805,15 @@ async function renderDownloadsTab() {
       }
 
       const totalBytes = eps.reduce((sum, e) => sum + (e.sizeBytes || 0), 0);
+      let resumeEp = eps[0];
+      let latestUpdatedAt = 0;
+      eps.forEach(ep => {
+        const prog = getOfflineProgress(ep.videoId);
+        if (prog && prog.time > 0 && (prog.updatedAt || 1) > latestUpdatedAt) {
+          latestUpdatedAt = prog.updatedAt || 1;
+          resumeEp = ep;
+        }
+      });
       const groupEl = document.createElement("div");
       groupEl.className = expandedDownloadShows.has(showName) ? "dl-group open" : "dl-group";
       groupEl.innerHTML = `
@@ -8810,14 +8823,14 @@ async function renderDownloadsTab() {
             <div class="dl-title">${escHtml(showName)}</div>
             <div class="dl-meta">${eps.length} episodes • ${formatBytes(totalBytes)}</div>
           </div>
-          <button class="dl-play-btn" aria-label="Play">${INLINE_PLAY_SVG}<span>Play</span></button>
-          <span class="dl-group-chevron">▾</span>
+          <button class="dl-play-btn" aria-label="${latestUpdatedAt ? "Resume" : "Play"}">${INLINE_PLAY_SVG}<span>${latestUpdatedAt ? "Resume" : "Play"}</span></button>
+          <span class="dl-group-chevron"><svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"><polyline points="6 9 12 15 18 9"></polyline></svg></span>
         </div>
         <div class="dl-group-body"></div>
       `;
       groupEl.querySelector(".dl-play-btn").onclick = e => {
         e.stopPropagation();
-        playOfflineDownload(eps[0]);
+        playOfflineDownload(resumeEp);
       };
       groupEl.querySelector(".dl-group-header").onclick = () => {
         const isNowOpen = groupEl.classList.toggle("open");
@@ -8925,7 +8938,9 @@ async function playOfflineDownload(record, opts = {}) {
   autoPlayStreams = [];
   currentPlayingStream = null;
   nextEpisodeObj = null;
+  autoNextDismissedForVideoId = "";
   resetSkipSegments();
+  resolveNextOfflineEpisode(record, mySession);
   offlineSubtitles = Array.isArray(record.savedSubtitles) ? record.savedSubtitles : [];
   clearSubtitles();
   hideFloatingCTAs();
@@ -9138,6 +9153,34 @@ function skipActiveSegment() {
   scheduleHudHide();
 }
 
+function formatNextEpisodeLabel(epObj) {
+  if (!epObj) return "";
+  if (epObj.isOffline) return epObj.label || "Next Episode";
+  return `S${epObj.season}E${epObj.episode}`;
+}
+
+async function resolveNextOfflineEpisode(record, sessionId) {
+  const showName = inferShowTitle(record);
+  if (!showName || !record?.videoId) return;
+  try {
+    const all = await getAllDownloads();
+    if (sessionId !== playbackSessionId || !playContext?.isOffline || playContext.videoId !== record.videoId) return;
+    const eps = all
+      .filter(it => inferShowTitle(it) === showName)
+      .sort((a, b) => (a.videoId || "").localeCompare(b.videoId || "", undefined, { numeric: true }));
+    const curIdx = eps.findIndex(e => e.videoId === record.videoId);
+    if (curIdx !== -1 && curIdx + 1 < eps.length) {
+      const nextRec = eps[curIdx + 1];
+      nextEpisodeObj = {
+        isOffline: true,
+        record: nextRec,
+        label: formatDownloadEpTag(nextRec.videoId, nextRec.title) || nextRec.title || "Next"
+      };
+      updateMediaSession(record.title, "Offline Download", record.poster || "");
+    }
+  } catch (e) {}
+}
+
 function updateFloatingCTAs() {
   const skipBtn = document.getElementById("skipSegmentBtn");
   const nextBtn = document.getElementById("nextEpisodeBtn");
@@ -9193,7 +9236,7 @@ function updateFloatingCTAs() {
     if (!video.paused && autoNextDismissedForVideoId !== curVidId) {
       startAutoNextCountdown();
     } else {
-      nextBtn.innerHTML = `<span>Next: S${nextEpisodeObj.season}E${nextEpisodeObj.episode}</span>${INLINE_PLAY_SVG}`;
+      nextBtn.innerHTML = `<span>Next: ${escHtml(formatNextEpisodeLabel(nextEpisodeObj))}</span>${INLINE_PLAY_SVG}`;
       nextBtn.classList.remove("hidden");
     }
   } else {
@@ -9213,23 +9256,25 @@ function cancelAutoNext(userCancelled = false) {
   const cancelBtn = document.getElementById("cancelAutoNextBtn");
   if (cancelBtn) cancelBtn.classList.add("hidden");
   if (nextEpisodeObj) {
-    document.getElementById("nextEpisodeBtn").innerHTML = `<span>Next: S${nextEpisodeObj.season}E${nextEpisodeObj.episode}</span>${INLINE_PLAY_SVG}`;
+    document.getElementById("nextEpisodeBtn").innerHTML = `<span>Next: ${escHtml(formatNextEpisodeLabel(nextEpisodeObj))}</span>${INLINE_PLAY_SVG}`;
   }
 }
 
 function startAutoNextCountdown() {
   cancelAutoNext();
   if (partyRoom && !partyIsHost && !partyAllowGuestControls) return;
-  if (!nextEpisodeObj || !playContext?.item || playContext.isOffline) return;
+  if (!nextEpisodeObj) return;
+  if (!nextEpisodeObj.isOffline && (!playContext?.item || playContext.isOffline)) return;
   const delay = Number(localStorage.getItem("vanta_autonext_sec") ?? 5);
   if (!Number.isFinite(delay) || delay <= 0) return;
 
   autoNextRemaining = delay;
+  const nextLbl = escHtml(formatNextEpisodeLabel(nextEpisodeObj));
   const nextBtn = document.getElementById("nextEpisodeBtn");
   const cancelBtn = document.getElementById("cancelAutoNextBtn");
   nextBtn.classList.remove("hidden");
   cancelBtn.classList.remove("hidden");
-  nextBtn.innerHTML = `<span>Next: S${nextEpisodeObj.season}E${nextEpisodeObj.episode} in ${autoNextRemaining}s</span>${INLINE_PLAY_SVG}`;
+  nextBtn.innerHTML = `<span>Next: ${nextLbl} in ${autoNextRemaining}s</span>${INLINE_PLAY_SVG}`;
 
   autoNextTimer = setInterval(() => {
     autoNextRemaining--;
@@ -9237,7 +9282,7 @@ function startAutoNextCountdown() {
       cancelAutoNext();
       playNextEpisode();
     } else {
-      nextBtn.innerHTML = `<span>Next: S${nextEpisodeObj.season}E${nextEpisodeObj.episode} in ${autoNextRemaining}s</span>${INLINE_PLAY_SVG}`;
+      nextBtn.innerHTML = `<span>Next: ${nextLbl} in ${autoNextRemaining}s</span>${INLINE_PLAY_SVG}`;
     }
   }, 1000);
 }
@@ -9252,7 +9297,12 @@ function hideFloatingCTAs() {
 
 function playNextEpisode() {
   cancelAutoNext();
-  if (!nextEpisodeObj || !playContext?.item) return;
+  if (!nextEpisodeObj) return;
+  if (nextEpisodeObj.isOffline && nextEpisodeObj.record) {
+    playOfflineDownload(nextEpisodeObj.record);
+    return;
+  }
+  if (!playContext?.item) return;
   const ep = nextEpisodeObj;
   const seriesId = playContext.item._id || playContext.item.id;
   const vidId = ep.id || `${seriesId}:${ep.season}:${ep.episode}`;
@@ -10610,7 +10660,7 @@ function openPlaybackSpeedSheet() {
 function openShowStreamsSheet(opts = null) {
   const body = document.getElementById("sheetBody");
   const titleEl = document.getElementById("sheetTitle");
-  openSheet(`Available Streams (${allFoundStreams.length})`, "", resolvePlayerMenuBackOpts(opts));
+  openSheet(`Available Streams (${allFoundStreams.length})`, "", { ...resolvePlayerMenuBackOpts(opts), tall: true });
   body.innerHTML = "";
 
   if (!allFoundStreams.length) {
@@ -11623,6 +11673,7 @@ video.addEventListener("ended", () => {
   clearTimeout(hudTimer);
   if (playContext?.isOffline) {
     clearOfflineProgress(playContext.videoId);
+    if (nextEpisodeObj?.isOffline) startAutoNextCountdown();
   } else {
     if (playContext?.type === "series" && playContext.videoId) {
       const sId = playContext.item?._id || playContext.item?.id || playContext.videoId.split(":")[0];

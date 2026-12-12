@@ -2167,6 +2167,10 @@ video {
   will-change: transform;
 }
 .sheet-backdrop.is-open .sheet { transform: translate3d(0, 0, 0); }
+.sheet.is-tall {
+  height: 76vh;
+  min-height: 76vh;
+}
 .sheet.is-dragging { transition: none !important; }
 .sheet-grabber-wrap {
   display: flex;
@@ -2457,10 +2461,13 @@ body.overlay-open {
   cursor: pointer;
 }
 .dl-group-chevron {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
   color: var(--muted);
-  font-size: 0.9rem;
-  padding: 0 6px;
-  transition: transform 0.2s ease;
+  padding: 0 4px;
+  flex-shrink: 0;
+  transition: transform 0.22s cubic-bezier(0.22, 1, 0.36, 1);
 }
 .dl-group.open .dl-group-chevron { transform: rotate(180deg); }
 .dl-group-body {
@@ -2896,6 +2903,10 @@ body.vanta-player-force-land .sheet-backdrop {
 body.vanta-player-force-land .sheet-backdrop .sheet {
   max-height: 82vw;
   padding-bottom: calc(20px + env(safe-area-inset-left));
+}
+body.vanta-player-force-land .sheet-backdrop .sheet.is-tall {
+  height: 82vw;
+  min-height: 82vw;
 }
 body.vanta-player-force-land .mini-toast {
   top: 50%;
