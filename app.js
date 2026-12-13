@@ -7,7 +7,7 @@ if (typeof Promise.withResolvers !== "function") {
   };
 }
 
-const APP_VERSION = "v0.4.32";
+const APP_VERSION = "v0.4.33";
 
 // --- Persistent Crash Log Ring Buffer (survives iOS Jetsam reloads) ---
 const CRASH_LOG_KEY = "vanta_crash_log";
@@ -5043,7 +5043,7 @@ function refreshSearchControls(preserveSelection = true) {
   if (groups.length > 1) {
     const allOpt = document.createElement("option");
     allOpt.value = "all";
-    allOpt.textContent = `All Catalogs (${groups.length})`;
+    allOpt.textContent = "All Catalogs";
     catSel.appendChild(allOpt);
   }
   groups.forEach(g => {
@@ -5060,6 +5060,7 @@ function refreshSearchControls(preserveSelection = true) {
   } else {
     searchCatalogFilter = "all";
   }
+  catSel.classList.toggle("hidden", groups.length <= 1);
   catSel.value = searchCatalogFilter;
   catSel.classList.toggle("is-active", groups.length > 1 && searchCatalogFilter !== "all");
   refreshSearchTypeOptions(preserveSelection);
