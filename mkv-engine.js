@@ -1,4 +1,4 @@
-// mkv-engine.js (v0.4.17 — Synchronous Post-Seek Resume Intent & iOS Background Recovery)
+// mkv-engine.js (v0.4.29 — OpenSubtitles videoHash from Init Reads + Synced Resume)
 
 const MEDIABUNNY_URLS = [
   new URL("./mediabunny/mediabunny.min.mjs", import.meta.url).href,
@@ -34,6 +34,30 @@ const corsBlockedHosts = new Set();
 
 export function isMkvWasmSupported() {
   return Boolean(window.ManagedMediaSource || window.MediaSource);
+}
+
+const OPENSUB_HASH_CHUNK = 65536;
+const OPENSUB_MASK64 = 0xffffffffffffffffn;
+
+export function computeOpenSubtitlesHashFromSlices(fileSize, head64K, tail64K) {
+  if (!Number.isFinite(fileSize) || fileSize < OPENSUB_HASH_CHUNK) return "";
+  const hView = head64K instanceof Uint8Array
+    ? head64K
+    : (head64K instanceof ArrayBuffer ? new Uint8Array(head64K) : null);
+  const tView = tail64K instanceof Uint8Array
+    ? tail64K
+    : (tail64K instanceof ArrayBuffer ? new Uint8Array(tail64K) : null);
+  if (!hView || !tView || hView.byteLength < OPENSUB_HASH_CHUNK || tView.byteLength < OPENSUB_HASH_CHUNK) {
+    return "";
+  }
+  let hash = BigInt(Math.floor(fileSize)) & OPENSUB_MASK64;
+  const hDv = new DataView(hView.buffer, hView.byteOffset, OPENSUB_HASH_CHUNK);
+  const tDv = new DataView(tView.buffer, tView.byteOffset, OPENSUB_HASH_CHUNK);
+  for (let i = 0; i < OPENSUB_HASH_CHUNK; i += 8) {
+    hash = (hash + hDv.getBigUint64(i, true)) & OPENSUB_MASK64;
+    hash = (hash + tDv.getBigUint64(i, true)) & OPENSUB_MASK64;
+  }
+  return hash.toString(16).padStart(16, "0");
 }
 
 function withTimeout(promise, ms, code = "PARSE_TIMEOUT") {
@@ -458,6 +482,25 @@ async function createByteSource(opts, abortCtrl) {
   let rawReadFn = null;
   let tracksNetBytesDirectly = false;
   let disposableFetcher = null;
+  let hashHead64K = null;
+  let hashTail64K = null;
+  let cachedOpenSubHash = "";
+  let openSubHashPromise = null;
+
+  const captureHashSlices = (start, view) => {
+    if (!view || !view.byteLength || contentLength < OPENSUB_HASH_CHUNK) return;
+    if (!hashHead64K && start === 0 && view.byteLength >= OPENSUB_HASH_CHUNK) {
+      hashHead64K = view.slice(0, OPENSUB_HASH_CHUNK);
+    }
+    const tailStart = contentLength - OPENSUB_HASH_CHUNK;
+    const endExcl = start + view.byteLength;
+    if (!hashTail64K && start <= tailStart && endExcl >= contentLength) {
+      const rel = tailStart - start;
+      if (rel >= 0 && rel + OPENSUB_HASH_CHUNK <= view.byteLength) {
+        hashTail64K = view.slice(rel, rel + OPENSUB_HASH_CHUNK);
+      }
+    }
+  };
 
   if (file) {
     contentLength = file.size;
@@ -954,6 +997,9 @@ async function createByteSource(opts, abortCtrl) {
             shortErr.code = "SHORT_READ_CLIP";
             throw shortErr;
           }
+          if (!abortCtrl.signal.aborted && !isShortRead) {
+            captureHashSlices(start, view);
+          }
           if (!abortCtrl.signal.aborted && !initDone && !isShortRead) {
             initCache.set(blockIdx, view);
             while (initCache.size > MAX_INIT_CACHED_BLOCKS) {
@@ -1007,6 +1053,9 @@ async function createByteSource(opts, abortCtrl) {
           console.log(`[MKV init read #${rIdx}] req bytes=${offset}-${end - 1} (${Math.round(actualSize / 1024)} KB)`);
         }
         const { status, buf } = await fetchRangeBuffer(offset, end - 1, actualSize);
+        if (!abortCtrl.signal.aborted && buf.byteLength === actualSize) {
+          captureHashSlices(offset, new Uint8Array(buf));
+        }
         const dt = Math.round(performance.now() - rStart);
         if (!initDone) {
           initBytesRead += buf.byteLength;
@@ -1080,6 +1129,46 @@ async function createByteSource(opts, abortCtrl) {
     head256KPromise = null;
   };
 
+  const clearHashCache = () => {
+    hashHead64K = null;
+    hashTail64K = null;
+  };
+
+  const computeOpenSubtitlesHash = () => {
+    if (cachedOpenSubHash) return Promise.resolve(cachedOpenSubHash);
+    if (openSubHashPromise) return openSubHashPromise;
+    if (contentLength < OPENSUB_HASH_CHUNK) return Promise.resolve("");
+    openSubHashPromise = (async () => {
+      try {
+        let head = hashHead64K;
+        if (!head && head256KCache && head256KCache.byteLength >= OPENSUB_HASH_CHUNK) {
+          head = head256KCache.subarray(0, OPENSUB_HASH_CHUNK);
+        }
+        if (!head) {
+          const hBuf = await read(0, OPENSUB_HASH_CHUNK);
+          if (abortCtrl.signal.aborted || !hBuf || hBuf.byteLength < OPENSUB_HASH_CHUNK) return "";
+          head = new Uint8Array(hBuf, 0, OPENSUB_HASH_CHUNK);
+        }
+        let tail = hashTail64K;
+        if (!tail) {
+          const tailStart = contentLength - OPENSUB_HASH_CHUNK;
+          const tBuf = await read(tailStart, OPENSUB_HASH_CHUNK);
+          // EOF guard: only hash if the full final 64 KB was returned
+          if (abortCtrl.signal.aborted || !tBuf || tBuf.byteLength !== OPENSUB_HASH_CHUNK) return "";
+          tail = new Uint8Array(tBuf);
+        }
+        const hash = computeOpenSubtitlesHashFromSlices(contentLength, head, tail);
+        if (hash) cachedOpenSubHash = hash;
+        return hash;
+      } catch {
+        return "";
+      } finally {
+        clearHashCache();
+      }
+    })();
+    return openSubHashPromise;
+  };
+
   return {
     contentLength,
     file,
@@ -1087,6 +1176,8 @@ async function createByteSource(opts, abortCtrl) {
     read,
     readHead256K,
     clearHeadCache,
+    clearHashCache,
+    computeOpenSubtitlesHash,
     setInitDone(v) {
       initDone = Boolean(v);
       if (initDone) {
@@ -1107,6 +1198,7 @@ async function createByteSource(opts, abortCtrl) {
     },
     clearCache() {
       clearHeadCache();
+      clearHashCache();
       initCache.clear();
       inFlightInitBlocks.clear();
       blockCache.clear();
@@ -2396,6 +2488,7 @@ async function createMediabunnyMkvPlayer(videoEl, opts, byteSource, abortCtrl) {
           console.warn(`[MKV:MB] Language mismatch (${preferredLang}): tracks=[${langsFound}]`);
           const mmErr = new Error(`LANGUAGE_MISMATCH: ${langsFound}`);
           mmErr.code = "LANGUAGE_MISMATCH";
+          mmErr.contentLength = byteSource.contentLength;
           onLanguageMismatch(mmErr);
           await destroy();
           throw mmErr;
@@ -3067,6 +3160,7 @@ async function createLibavMkvPlayer(videoEl, opts, byteSource, abortCtrl) {
           const langsFound = audioTracks.map(t => t.lang || "und").join(", ");
           const mmErr = new Error(`LANGUAGE_MISMATCH: ${langsFound}`);
           mmErr.code = "LANGUAGE_MISMATCH";
+          mmErr.contentLength = byteSource.contentLength;
           onLanguageMismatch(mmErr);
           await destroy();
           throw mmErr;
@@ -3596,7 +3690,7 @@ export async function createMkvPlayer(videoEl, opts = {}) {
       return origDestroy();
     };
     const dur = player.info?.duration || player.info?.input?.duration || NaN;
-    extractMkvChapters(byteSource, dur).then(({ chapters, segments }) => {
+    const chapPromise = extractMkvChapters(byteSource, dur).then(({ chapters, segments }) => {
       if (abortCtrl.signal.aborted) return;
       player.chapters = chapters;
       player.segments = segments;
@@ -3605,8 +3699,20 @@ export async function createMkvPlayer(videoEl, opts = {}) {
         console.log(`[MKV] Chapters: ${chapters.length} found${found.length ? " | " + found.join(", ") : ""}`);
       }
       if (typeof opts.onChapters === "function") opts.onChapters({ chapters, segments });
-    }).catch(() => {}).finally(() => {
+    }).catch(() => {});
+
+    const hashPromise = byteSource.computeOpenSubtitlesHash().then(videoHash => {
+      if (abortCtrl.signal.aborted || !videoHash) return;
+      player.videoHash = videoHash;
+      console.log(`[MKV] OpenSubtitles videoHash=${videoHash} (size=${byteSource.contentLength})`);
+      if (typeof opts.onVideoHash === "function") {
+        opts.onVideoHash({ videoHash, videoSize: byteSource.contentLength });
+      }
+    }).catch(() => {});
+
+    Promise.allSettled([chapPromise, hashPromise]).finally(() => {
       byteSource.clearHeadCache();
+      byteSource.clearHashCache();
     });
     return player;
   };

@@ -7,7 +7,7 @@ if (typeof Promise.withResolvers !== "function") {
   };
 }
 
-const APP_VERSION = "v0.4.27";
+const APP_VERSION = "v0.4.29";
 
 // --- Persistent Crash Log Ring Buffer (survives iOS Jetsam reloads) ---
 const CRASH_LOG_KEY = "vanta_crash_log";
@@ -205,7 +205,8 @@ function updateSettingsSummaries() {
   const sizeVal = localStorage.getItem("vanta_stream_size") || "balanced";
   const langVal = getPreferredAudioLang();
   const langLabel = langVal === "any" ? "Any" : getLanguageName(langVal);
-  setTxt("sumPlayback", `${resMap[resVal] || resVal} · ${sizeMap[sizeVal] || "Balanced"} · ${langLabel}`);
+  const mp4Tag = isPreferMp4Enabled() ? " · MP4" : "";
+  setTxt("sumPlayback", `${resMap[resVal] || resVal} · ${sizeMap[sizeVal] || "Balanced"} · ${langLabel}${mp4Tag}`);
 
   const autoSubPref = localStorage.getItem("vanta_auto_subs") || "off";
   const autoSub = autoSubPref === "on" ? "Auto" : (autoSubPref === "foreign" ? "Foreign" : "Manual");
@@ -318,7 +319,19 @@ function appendPartyLog(tag, msg) {
   if (!partyLogFlushTimer) partyLogFlushTimer = setTimeout(flushPartyLogNow, 400);
 }
 
-window.addEventListener("pagehide", flushPartyLogNow);
+window.addEventListener("pagehide", () => {
+  try {
+    if (typeof partyRoom !== "undefined" && partyRoom && typeof publishPartySelfProfile === "function") {
+      publishPartySelfProfile(true);
+    }
+    if (typeof friendRooms !== "undefined" && friendRooms?.size) {
+      for (const [, slot] of friendRooms.entries()) {
+        try { slot.sendLeaving?.(); } catch (e) {}
+      }
+    }
+  } catch (e) {}
+  flushPartyLogNow();
+});
 
 function getPartyLogHeader() {
   const peers = typeof partyActivePeers !== "undefined" ? partyActivePeers.size : 0;
@@ -424,7 +437,7 @@ const PROFILE_AVATAR_PALETTE = [
 ];
 const PER_PROFILE_PREF_KEYS = [
   "alder_res", "vanta_stream_size", "alder_lang", "vanta_autonext_sec",
-  "vanta_skip_intro", "alder_extPlayer", "vanta_dl_location", "vanta_force_landscape",
+  "vanta_skip_intro", "vanta_prefer_mp4", "alder_extPlayer", "vanta_dl_location", "vanta_force_landscape",
   "vanta_sub_lang", "vanta_auto_subs", "alder_sub_size",
   "alder_sub_color", "alder_sub_bg", "alder_sub_pos", "vanta_party_name"
 ];
@@ -597,6 +610,10 @@ let activeSubLangFilter = "all";
 const MAX_LANG_MISMATCH_ATTEMPTS = 5;
 let langMismatchCandidate = null;
 let langMismatchAttempts = 0;
+let langMismatchRejectedSizes = new Set();
+let currentSubFetchKey = "";
+let currentSubHasHashMatch = false;
+let activeFriendBannerMeta = null;
 let currentStreamIgnoreLang = false;
 let sessionIgnoreLangPref = false;
 let currentStreamAudioIsForeign = false;
@@ -1344,6 +1361,40 @@ function isDebridSafeMode() {
   return (localStorage.getItem("vanta_debrid_safe") || "on") === "on";
 }
 
+function isPreferMp4Enabled() {
+  return (localStorage.getItem("vanta_prefer_mp4") || "off") === "on";
+}
+
+function ensurePreferMp4SettingRow() {
+  let el = document.getElementById("preferMp4Pref");
+  if (!el) {
+    const anchorRow = document.getElementById("streamSizePref")?.closest(".ios-row")
+      || document.getElementById("resPref")?.closest(".ios-row")
+      || document.getElementById("forceLandPref")?.closest(".ios-row");
+    if (anchorRow?.parentElement) {
+      const row = document.createElement("div");
+      row.className = "ios-row";
+      row.id = "preferMp4Row";
+      row.innerHTML = `
+        <div>
+          <div class="ios-row-label">Prefer MP4 (AirPlay)</div>
+          <div class="ios-row-sub">Prioritize AirPlay-compatible MP4/HLS streams over MKV</div>
+        </div>
+        <label class="ios-switch">
+          <input id="preferMp4Pref" type="checkbox" />
+          <span class="ios-switch-track"></span>
+        </label>
+      `;
+      anchorRow.parentElement.insertBefore(row, anchorRow.nextSibling);
+      el = row.querySelector("#preferMp4Pref");
+    }
+  }
+  if (el) {
+    el.checked = isPreferMp4Enabled();
+    el.onchange = savePrefs;
+  }
+}
+
 function getDownloadLocation() {
   return localStorage.getItem("vanta_dl_location") || "vanta";
 }
@@ -1500,6 +1551,7 @@ function saveSubPrefs() {
 async function init() {
   document.getElementById("resPref").value = localStorage.getItem("alder_res") || "1080p";
   document.getElementById("streamSizePref").value = localStorage.getItem("vanta_stream_size") || "balanced";
+  ensurePreferMp4SettingRow();
   document.getElementById("langPref").value = localStorage.getItem("alder_lang") || "eng";
   document.getElementById("autoNextPref").value = localStorage.getItem("vanta_autonext_sec") ?? "5";
   const skipIntroEl = document.getElementById("skipIntroPref");
@@ -1852,6 +1904,7 @@ function syncViewingPrefsToDOM() {
   const setChk = (id, checked) => { const el = document.getElementById(id); if (el) el.checked = Boolean(checked); };
   setVal("resPref", localStorage.getItem("alder_res") || "1080p");
   setVal("streamSizePref", localStorage.getItem("vanta_stream_size") || "balanced");
+  setChk("preferMp4Pref", isPreferMp4Enabled());
   setVal("langPref", localStorage.getItem("alder_lang") || "eng");
   setVal("autoNextPref", localStorage.getItem("vanta_autonext_sec") ?? "5");
   setChk("skipIntroPref", (localStorage.getItem("vanta_skip_intro") || "on") === "on");
@@ -2716,6 +2769,8 @@ function savePrefs() {
   localStorage.setItem("vanta_autonext_sec", document.getElementById("autoNextPref").value);
   const skipIntroEl = document.getElementById("skipIntroPref");
   if (skipIntroEl) localStorage.setItem("vanta_skip_intro", skipIntroEl.checked ? "on" : "off");
+  const preferMp4El = document.getElementById("preferMp4Pref");
+  if (preferMp4El) localStorage.setItem("vanta_prefer_mp4", preferMp4El.checked ? "on" : "off");
   localStorage.setItem("alder_extPlayer", document.getElementById("extPlayerPref").value);
   localStorage.setItem("vanta_dl_location", document.getElementById("dlLocationPref").value);
   localStorage.setItem("vanta_force_landscape", document.getElementById("forceLandPref").checked ? "on" : "off");
@@ -5910,7 +5965,7 @@ function saveCachedStream(videoId, stream) {
       _sizeBytes: Number(stream._sizeBytes || stream.behaviorHints?.videoSize || 0),
       _sizeText: stream._sizeText || "",
       _container: stream._container || "STREAM", _isConfirmedMkv: Boolean(stream._isConfirmedMkv),
-      _isCached: Boolean(stream._isCached), savedAt: Date.now()
+      _isCached: Boolean(stream._isCached), audioLang: getPreferredAudioLang(), savedAt: Date.now()
     }));
   } catch (e) {}
 }
@@ -6290,12 +6345,15 @@ async function fetchAndProcessStreams(type, videoId, isLive = false, preferredSi
       if (!cachedAddonDone && !cachedWaitTimedOut) return;
       const processed = processRawStreams(collected, isLive, preferredSig, type);
       const prefLang = getPreferredAudioLang();
+      const preferMp4 = !isLive && isPreferMp4Enabled();
       const needsNonEngMatch = !isLive && prefLang !== "any" && prefLang !== "eng";
       const hasStrongMatch = isLive
         ? processed.length > 0
         : needsNonEngMatch
-          ? processed.some(s => !s._isUncached && s._isCached && (!s._isConfirmedMkv || isMkvWasmSupported()) && s._matchesPrefLang)
-          : processed.some(s => !s._isUncached && s._isCached && (!s._isConfirmedMkv || isMkvWasmSupported()) && s._score >= 100);
+          ? processed.some(s => !s._isUncached && s._isCached && (!s._isConfirmedMkv || isMkvWasmSupported()) && s._matchesPrefLang && (!preferMp4 || s._container === "MP4" || s._container === "HLS"))
+          : preferMp4
+            ? processed.some(s => !s._isUncached && s._isCached && (s._container === "MP4" || s._container === "HLS") && s._score >= 250)
+            : processed.some(s => !s._isUncached && s._isCached && (!s._isConfirmedMkv || isMkvWasmSupported()) && s._score >= 100);
       if (hasStrongMatch) {
         resolvedEarly = true;
         clearTimeout(earlyTimer);
@@ -6363,6 +6421,7 @@ function rankStreams(streams, isLive = false, preferredSig = null, mediaType = "
   const prefRes = localStorage.getItem("alder_res") || "1080p";
   const prefSize = localStorage.getItem("vanta_stream_size") || "balanced";
   const prefLang = getPreferredAudioLang();
+  const preferMp4 = !isLive && isPreferMp4Enabled();
 
   const uncachedRe = /(⏳|⬇|☁️?|📥|💤|❌|✖|🧲|uncached|not cached|caching to debrid|\[(?:tb|rd|ad|pm|dl|ed|oc) download\]|\bdownload\b)/i;
   const cachedRe = /(⚡|✅|(?:tb|rd|ad|pm|dl|ed|oc)\+|instant|cached)/i;
@@ -6409,10 +6468,12 @@ function rankStreams(streams, isLive = false, preferredSig = null, mediaType = "
 
       let matchesPrefLang = false;
       let isMultiLang = false;
+      let isWrongForeignLang = false;
       if (prefLang !== "any" && prefLangObj?.streamRe) {
         matchesPrefLang = prefLangObj.streamRe.test(text);
         isMultiLang = multiLangRe.test(text);
         const hasForeign = anyForeignRe.test(text);
+        isWrongForeignLang = Boolean(hasForeign && !matchesPrefLang);
         if (prefLang === "eng") {
           if (matchesPrefLang && !hasForeign) score += 90;
           else if (hasForeign && !matchesPrefLang) score -= 240;
@@ -6425,16 +6486,24 @@ function rankStreams(streams, isLive = false, preferredSig = null, mediaType = "
       }
 
       // Within the same resolution tier, lightly prefer native MP4/HLS over MKV for faster startup,
-      // EXCEPT when searching for a non-English language without an explicit tag match (MKVs expose audio tracks).
+      // or strongly prioritize Safari/AirPlay-safe MP4/HLS when Prefer MP4 (AirPlay) is enabled.
       const mkvOk = isMkvWasmSupported();
+      const hasDvForMp4Check = /\bdv\b|\bdovi\b|dolby[\s.-]?vision/i.test(text);
+      const isSafariSafeMp4 = isMp4 && !isConfirmedMkv && !hasDvForMp4Check && !/\bhev1\b/i.test(text);
       const nonEngInspectMkv = prefLang !== "any" && prefLang !== "eng" && !matchesPrefLang && mkvOk;
-      if (nonEngInspectMkv) {
-        if (isConfirmedMkv) score += isMultiLang ? 65 : 30;
+      if (preferMp4) {
+        if (isSafariSafeMp4 && !isWrongForeignLang) score += 280;
+        else if (isHls && !isWrongForeignLang) score += 240;
+        if (isConfirmedMkv) score -= (mkvOk ? 140 : 260);
       } else {
-        if (isMp4) score += mkvOk ? 40 : 180;
-        if (isHls) score += mkvOk ? 30 : 140;
+        if (nonEngInspectMkv) {
+          if (isConfirmedMkv) score += isMultiLang ? 65 : 30;
+        } else {
+          if (isMp4) score += mkvOk ? 40 : 180;
+          if (isHls) score += mkvOk ? 30 : 140;
+        }
+        if (isConfirmedMkv && !mkvOk) score -= 260;
       }
-      if (isConfirmedMkv && !mkvOk) score -= 260;
 
       // Favor file sizes according to Stream Size preference (Balanced / Data Saver / Max Quality)
       const estSizeBytes = s.behaviorHints?.videoSize || (() => {
@@ -10021,6 +10090,9 @@ async function startPlayback(item, type, videoId, title, startAtSec, backdropUrl
   activeStreamFilters = { res: "all", size: "all", lang: "all", sort: "best" };
   langMismatchCandidate = null;
   langMismatchAttempts = 0;
+  langMismatchRejectedSizes = new Set();
+  currentSubFetchKey = "";
+  currentSubHasHashMatch = false;
   currentStreamIgnoreLang = false;
   sessionIgnoreLangPref = false;
   currentStreamAudioIsForeign = false;
@@ -10096,6 +10168,9 @@ async function startPlayback(item, type, videoId, title, startAtSec, backdropUrl
 
   const seriesIdForSig = (!isLive && type === "series") ? (item?._id || item?.id || videoId.split(":")[0]) : null;
   let preferredSig = seriesIdForSig ? getSeriesSignature(seriesIdForSig) : null;
+  if (preferredSig && isPreferMp4Enabled() && preferredSig.container === "MKV") {
+    preferredSig = null;
+  }
   if (!isLive && partyRoom && !partyIsHost && partyLastState && partyLastState.videoId === videoId && (partyLastState.streamFilename || partyLastState.streamSizeBytes > 0)) {
     const hostParsed = partyLastState.streamFilename ? parseStreamSignature({ _filename: partyLastState.streamFilename }) : {};
     preferredSig = {
@@ -10128,7 +10203,6 @@ async function startPlayback(item, type, videoId, title, startAtSec, backdropUrl
   allFoundStreams = found;
 
   if (!isLive) {
-    fetchSubtitles(type, videoId, mySession);
     fetchIntroDbSegments(type, videoId, mySession);
     if (type === "series") {
       const seriesId = item._id || item.id || videoId.split(":")[0];
@@ -10136,8 +10210,21 @@ async function startPlayback(item, type, videoId, title, startAtSec, backdropUrl
     }
   }
 
-  // Stream persistence: promote cached stream via exact URL, filename, byte size, or add-on + size + release title
-  if (cachedStream) {
+  // Stream persistence: promote cached stream unless Prefer MP4 prefers a fresh MP4/HLS or preferred audio language changed
+  const prefAudioNow = getPreferredAudioLang();
+  const skipCachedForLangChange = Boolean(
+    cachedStream?.audioLang &&
+    prefAudioNow !== "any" &&
+    cachedStream.audioLang !== prefAudioNow
+  );
+  const skipCachedMkvForAirplay = Boolean(
+    isPreferMp4Enabled() &&
+    cachedStream?._isConfirmedMkv &&
+    allFoundStreams[0] &&
+    !allFoundStreams[0]._isUncached &&
+    (allFoundStreams[0]._container === "MP4" || allFoundStreams[0]._container === "HLS")
+  );
+  if (cachedStream && !skipCachedMkvForAirplay && !skipCachedForLangChange) {
     const matchIdx = findCachedStreamMatchIndex(allFoundStreams, cachedStream);
     if (matchIdx > 0) {
       const [matched] = allFoundStreams.splice(matchIdx, 1);
@@ -10146,6 +10233,7 @@ async function startPlayback(item, type, videoId, title, startAtSec, backdropUrl
   }
 
   if (!allFoundStreams.length) {
+    if (!isLive) fetchSubtitles(type, videoId, mySession);
     loaderStatus.textContent = "No streams found.";
     return;
   }
@@ -10154,6 +10242,11 @@ async function startPlayback(item, type, videoId, title, startAtSec, backdropUrl
   autoPlayStreams = isLive
     ? allFoundStreams.slice()
     : allFoundStreams.filter(s => !s._isUncached && (!s._isConfirmedMkv || isMkvWasmSupported()));
+
+  if (!isLive) {
+    const firstForSubs = autoPlayStreams[0] || allFoundStreams[0];
+    fetchSubtitles(type, videoId, mySession, buildStreamSubExtras(firstForSubs));
+  }
 
   if (!autoPlayStreams.length) {
     currentPlayingStream = allFoundStreams[0];
@@ -10172,6 +10265,19 @@ function loadStreamFromQueue(idx) {
   clearWatchdogs();
   clearTimeout(videoCheckTimer);
   playerOverlay.classList.remove("is-playing", "hud-hidden");
+
+  // Skip duplicate files (identical byte size) that already failed LANGUAGE_MISMATCH in this session
+  if (!sessionIgnoreLangPref && langMismatchRejectedSizes.size > 0) {
+    while (idx < autoPlayStreams.length) {
+      const candSize = Number(autoPlayStreams[idx]?._sizeBytes || autoPlayStreams[idx]?.behaviorHints?.videoSize || 0);
+      if (candSize > 0 && langMismatchRejectedSizes.has(candSize)) {
+        idx++;
+        streamIdx = idx;
+      } else {
+        break;
+      }
+    }
+  }
 
   if (idx >= autoPlayStreams.length) {
     // Foreign-film / anime fallback: if every stream skipped due to LANGUAGE_MISMATCH, play the best one in its original language
@@ -10286,6 +10392,16 @@ async function playSpecificStream(stream, statusMsg, allowAutoFailover, streamOp
         startAt: mkvStartAt,
         onChapters: ({ segments }) => {
           if (myAttempt === streamAttemptId && mySession === playbackSessionId) applyMkvSkipSegments(segments);
+        },
+        onVideoHash: ({ videoHash, videoSize }) => {
+          if (myAttempt !== streamAttemptId || mySession !== playbackSessionId) return;
+          if (!playContext || playContext.isLive || playContext.isOffline) return;
+          fetchSubtitles(playContext.type, playContext.videoId, mySession, {
+            videoHash,
+            videoSize: videoSize || stream._sizeBytes || stream.behaviorHints?.videoSize || 0,
+            filename: extractStreamFilename(stream),
+            allowAutoUpgrade: true
+          });
         },
         onStatus: msg => { if (myAttempt === streamAttemptId && mySession === playbackSessionId) loaderStatus.textContent = msg; },
         onError: err => {
@@ -10426,6 +10542,10 @@ async function playSpecificStream(stream, statusMsg, allowAutoFailover, streamOp
       const reason = err?.code || err?.message || "unknown";
       if (allowAutoFailover) {
         if (err?.code === "LANGUAGE_MISMATCH") {
+          const rejLen = Number(err?.contentLength || 0);
+          const rejHint = Number(stream?._sizeBytes || stream?.behaviorHints?.videoSize || 0);
+          if (rejLen > 0) langMismatchRejectedSizes.add(rejLen);
+          if (rejHint > 0) langMismatchRejectedSizes.add(rejHint);
           if (!langMismatchCandidate) langMismatchCandidate = stream;
           langMismatchAttempts++;
           if (langMismatchAttempts >= MAX_LANG_MISMATCH_ATTEMPTS) {
@@ -10460,6 +10580,25 @@ async function playSpecificStream(stream, statusMsg, allowAutoFailover, streamOp
   if (holdPausedNative) video.preload = "auto";
   video.src = stream.url;
   video.load();
+
+  if (!playContext?.isLive && !playContext?.isOffline) {
+    const baseExtras = buildStreamSubExtras(stream);
+    if (baseExtras.filename || baseExtras.videoSize) {
+      fetchSubtitles(playContext.type, playContext.videoId, mySession, baseExtras);
+    }
+    if (stream._container === "MP4") {
+      computeDirectMp4OpenSubtitlesHash(stream.url, baseExtras.videoSize).then(res => {
+        if (!res?.videoHash || myAttempt !== streamAttemptId || mySession !== playbackSessionId) return;
+        if (!playContext || playContext.isLive || playContext.isOffline) return;
+        fetchSubtitles(playContext.type, playContext.videoId, mySession, {
+          videoHash: res.videoHash,
+          videoSize: res.videoSize || baseExtras.videoSize || 0,
+          filename: baseExtras.filename || "",
+          allowAutoUpgrade: true
+        });
+      }).catch(() => {});
+    }
+  }
 
   if (allowAutoFailover) {
     const timeoutMs = playContext?.isLive ? LIVE_FAILOVER_MS : FAILOVER_MS;
@@ -11271,31 +11410,183 @@ async function maybeAutoLoadSubtitles(sessionId = null) {
   }
 }
 
-async function fetchSubtitles(type, videoId, sessionId = null) {
+function extractStreamFilename(stream) {
+  if (!stream || typeof stream !== "object") return "";
+  const direct = String(stream._filename || stream.behaviorHints?.filename || "").trim();
+  if (direct) return direct.split(/[\\/]/).pop().trim().slice(0, 180);
+  if (stream.url) {
+    try {
+      const seg = decodeURIComponent(new URL(stream.url).pathname.split("/").pop() || "").trim();
+      if (seg && /\.(mkv|mp4|m4v|avi|webm|mov|ts)$/i.test(seg)) return seg.slice(0, 180);
+    } catch (e) {}
+  }
+  const firstLine = String(stream.title || stream.description || "").split(/\r?\n/)[0]?.trim() || "";
+  if (firstLine && /\.(mkv|mp4|m4v|avi|webm)\b/i.test(firstLine)) {
+    const m = firstLine.match(/([^\s/\\|]+?\.(?:mkv|mp4|m4v|avi|webm))/i);
+    if (m) return m[1].slice(0, 180);
+  }
+  return firstLine.replace(/[^\w.\-\s()[\]]+/g, " ").replace(/\s+/g, " ").trim().slice(0, 120);
+}
+
+function buildStreamSubExtras(stream) {
+  if (!stream) return {};
+  const filename = extractStreamFilename(stream);
+  const videoSize = Number(stream._sizeBytes || stream.behaviorHints?.videoSize || 0) || 0;
+  const videoHash = String(stream.behaviorHints?.videoHash || "").trim();
+  return {
+    ...(videoHash ? { videoHash } : {}),
+    ...(videoSize > 0 ? { videoSize } : {}),
+    ...(filename ? { filename } : {})
+  };
+}
+
+function buildStremioSubtitleUrl(baseUrl, type, videoId, extras = null) {
+  const cleanBase = String(baseUrl || "").replace(/\/+$/, "");
+  const parts = [];
+  if (extras?.videoHash) parts.push(`videoHash=${encodeURIComponent(String(extras.videoHash))}`);
+  if (extras?.videoSize > 0) parts.push(`videoSize=${encodeURIComponent(String(Math.floor(extras.videoSize)))}`);
+  if (extras?.filename) parts.push(`filename=${encodeURIComponent(String(extras.filename).slice(0, 180))}`);
+  if (parts.length) {
+    return `${cleanBase}/subtitles/${encodeURIComponent(type)}/${encodeURIComponent(videoId)}/${parts.join("&")}.json`;
+  }
+  return `${cleanBase}/subtitles/${encodeURIComponent(type)}/${encodeURIComponent(videoId)}.json`;
+}
+
+async function computeDirectMp4OpenSubtitlesHash(url, knownSize = 0) {
+  const CHUNK = 65536;
+  const MASK64 = 0xffffffffffffffffn;
+  if (!url || typeof BigInt !== "function") return null;
+  try {
+    const ctrl = new AbortController();
+    const timer = setTimeout(() => ctrl.abort(), 8000);
+    try {
+      const hRes = await mediaFetch(url, { headers: { Range: `bytes=0-${CHUNK - 1}` }, cache: "no-store", signal: ctrl.signal });
+      if (hRes.status !== 206) { try { hRes.body?.cancel?.(); } catch {} return null; }
+      const cr = hRes.headers.get("Content-Range") || "";
+      const crMatch = cr.match(/\/(\d+)$/);
+      const fileSize = crMatch ? Number(crMatch[1]) : Number(knownSize || 0);
+      if (!Number.isFinite(fileSize) || fileSize < CHUNK) { try { hRes.body?.cancel?.(); } catch {} return null; }
+      const headBuf = await hRes.arrayBuffer();
+      if (headBuf.byteLength !== CHUNK) return null;
+
+      const tailStart = fileSize - CHUNK;
+      const tRes = await mediaFetch(url, { headers: { Range: `bytes=${tailStart}-${fileSize - 1}` }, cache: "no-store", signal: ctrl.signal });
+      if (tRes.status !== 206) { try { tRes.body?.cancel?.(); } catch {} return null; }
+      const tailBuf = await tRes.arrayBuffer();
+      // EOF guard: only hash if exact 64 KB tail was returned
+      if (tailBuf.byteLength !== CHUNK) return null;
+
+      let hash = BigInt(Math.floor(fileSize)) & MASK64;
+      const hDv = new DataView(headBuf);
+      const tDv = new DataView(tailBuf);
+      for (let i = 0; i < CHUNK; i += 8) {
+        hash = (hash + hDv.getBigUint64(i, true)) & MASK64;
+        hash = (hash + tDv.getBigUint64(i, true)) & MASK64;
+      }
+      const videoHash = hash.toString(16).padStart(16, "0");
+      console.log(`[Subs] MP4 OpenSubtitles videoHash=${videoHash} (size=${fileSize})`);
+      return { videoHash, videoSize: fileSize };
+    } finally {
+      clearTimeout(timer);
+    }
+  } catch (e) {
+    return null;
+  }
+}
+
+async function fetchSubtitles(type, videoId, sessionId = null, metaExtras = null) {
+  const extras = (metaExtras && typeof metaExtras === "object") ? metaExtras : {};
+  const hasHash = Boolean(extras.videoHash);
+  const hasExtras = Boolean(extras.videoHash || (extras.videoSize > 0) || extras.filename);
+  const fetchKey = `${type}|${videoId}|${extras.videoHash || ""}|${extras.videoSize || 0}|${extras.filename || ""}`;
+  if (fetchKey === currentSubFetchKey && availableSubtitles.length > 0) return;
+  if (!hasHash && currentSubHasHashMatch && availableSubtitles.length > 0) return;
+  currentSubFetchKey = fetchKey;
+
   const addons = subtitleAddons.length ? subtitleAddons : [{ name: "OpenSubtitles v3", baseUrl: FALLBACK_SUB_ADDON }];
-  const reqs = addons.map(a =>
-    proxiedFetch(`${a.baseUrl}/subtitles/${type}/${videoId}.json`)
-      .then(r => r.json())
-      .then(d => (d.subtitles || []).map(s => ({ ...s, _source: a.name, _normLang: normalizeLangCode(s.lang || "") })))
-      .catch(() => [])
-  );
+  const reqs = addons.map(async a => {
+    const primaryUrl = hasExtras ? buildStremioSubtitleUrl(a.baseUrl, type, videoId, extras) : buildStremioSubtitleUrl(a.baseUrl, type, videoId, null);
+    let subs = [];
+    let matchedWithExtras = false;
+    try {
+      const r = await proxiedFetch(primaryUrl);
+      if (r.ok) {
+        const d = await r.json();
+        if (Array.isArray(d?.subtitles) && d.subtitles.length) {
+          subs = d.subtitles;
+          matchedWithExtras = hasExtras;
+        }
+      }
+    } catch (e) {}
+    if (!subs.length && hasExtras) {
+      try {
+        const r2 = await proxiedFetch(buildStremioSubtitleUrl(a.baseUrl, type, videoId, null));
+        if (r2.ok) {
+          const d2 = await r2.json();
+          if (Array.isArray(d2?.subtitles)) subs = d2.subtitles;
+        }
+      } catch (e) {}
+    }
+    return subs.map((s, idx) => ({
+      ...s,
+      _source: a.name,
+      _normLang: normalizeLangCode(s.lang || ""),
+      _hashMatched: Boolean(hasHash && matchedWithExtras),
+      _addonRank: idx
+    }));
+  });
+
   const all = (await Promise.all(reqs)).flat().filter(s => s.url);
   if (sessionId && sessionId !== playbackSessionId) return;
+
+  // Deduplicate by URL, keeping the highest-priority (hash-matched) entry
+  const seenUrls = new Set();
+  const deduped = [];
+  for (const s of all) {
+    if (seenUrls.has(s.url)) continue;
+    seenUrls.add(s.url);
+    deduped.push(s);
+  }
 
   const prefLang = getPreferredSubLang();
   const langRe = getPreferredSubLangRegex();
 
-  // Prioritize preferred subtitle language and OpenSubtitles v3, keeping up to 120 tracks across languages
-  availableSubtitles = all.sort((a, b) => {
+  // Prioritize preferred subtitle language, hash-matched release tracks, and OpenSubtitles v3
+  availableSubtitles = deduped.sort((a, b) => {
     const aMatch = (prefLang === "any" || langRe.test(a._normLang || a.lang || "")) ? 0 : 1;
     const bMatch = (prefLang === "any" || langRe.test(b._normLang || b.lang || "")) ? 0 : 1;
     if (aMatch !== bMatch) return aMatch - bMatch;
+    const aHash = a._hashMatched ? 0 : 1;
+    const bHash = b._hashMatched ? 0 : 1;
+    if (aHash !== bHash) return aHash - bHash;
     const aOpen = (a._source || "").includes("OpenSubtitles") ? 0 : 1;
     const bOpen = (b._source || "").includes("OpenSubtitles") ? 0 : 1;
-    return aOpen - bOpen;
+    if (aOpen !== bOpen) return aOpen - bOpen;
+    return (a._addonRank || 0) - (b._addonRank || 0);
   }).slice(0, 120);
 
+  if (hasHash && availableSubtitles.some(s => s._hashMatched)) {
+    currentSubHasHashMatch = true;
+  }
+
   activeSubLangFilter = (prefLang !== "any" && availableSubtitles.some(s => s._normLang === prefLang)) ? prefLang : "all";
+
+  if (extras.allowAutoUpgrade && hasHash && !userTouchedSubtitles && activeSubLabel !== "Off") {
+    const autoMode = localStorage.getItem("vanta_auto_subs") || "off";
+    const autoEligible = autoMode === "on" || (autoMode === "foreign" && currentStreamAudioIsForeign);
+    if (autoEligible) {
+      const prefSub = getPreferredSubLang();
+      const subLangRe = getLangRegex(prefSub);
+      const bestHash = availableSubtitles.find(s =>
+        s._hashMatched && (prefSub === "any" || subLangRe.test(normalizeLangCode(s.lang || "")))
+      );
+      if (bestHash && bestHash.url !== activeSubId) {
+        await applyExternalSubtitle(bestHash, true, sessionId);
+        return;
+      }
+    }
+  }
+
   await maybeAutoLoadSubtitles(sessionId);
 }
 
@@ -12798,6 +13089,9 @@ function promoteToPartyHost(toastMsg = "You are now the Watch Party host", force
   if (!partyRoom) return;
   partyIsHost = true;
   partyHostEpoch = Math.max(Date.now(), (partyHostEpoch || 0) + 1, Number(forcedEpoch) || 0);
+  if (partyActivePeers.size === 0 && partyDisconnectedPeers.size === 0) {
+    partyLastPeerSeenAt = 0;
+  }
   for (const [pid, info] of partyPeerNames.entries()) {
     if (info?.isHost) partyPeerNames.set(pid, { ...info, isHost: false });
   }
@@ -12961,6 +13255,7 @@ function syncLivePartyPeerCount(skipSheetRefresh = false) {
     partyActivePeers.size === 0 &&
     partyDisconnectedPeers.size === 0 &&
     partyLastPeerSeenAt > 0 &&
+    (Date.now() - partyLastPeerSeenAt) >= 30000 &&
     (Date.now() - partyLastPeerSeenAt) < 10 * 60 * 1000 &&
     (Date.now() - partyLastAutoReconnectAt) > 30000
   );
@@ -13407,6 +13702,17 @@ async function joinWatchParty(code, asHost = false, opts = {}) {
     return;
   }
 
+  if (!isReconnect && partyRoom && partyCode === cleanCode) {
+    showToast(`Already in room ${cleanCode}`);
+    refreshWatchPartySheetIfOpen();
+    return;
+  }
+
+  if (!isReconnect) {
+    markAllFriendInvitesForRoomExpired(cleanCode);
+    dismissFriendBannerIfMatches({ roomCode: cleanCode });
+  }
+
   if (isReconnect) {
     stopPartyHostHeartbeat();
     if (partyPeerSyncTimer) { clearInterval(partyPeerSyncTimer); partyPeerSyncTimer = null; }
@@ -13605,7 +13911,11 @@ async function leaveWatchParty(silent = false) {
   partyLocalSeekUntil = 0;
   try {
   const leavingCode = partyCode;
+  const wasHostLeaving = Boolean(partyIsHost);
   if (partyRoom) appendPartyLog("ROOM", `Leaving ${leavingCode} (silent=${silent} host=${partyIsHost})`);
+  if (partyRoom && wasHostLeaving && leavingCode) {
+    broadcastInviteCancelForRoom(leavingCode);
+  }
   stopPartyHostHeartbeat();
   if (partyPeerSyncTimer) { clearInterval(partyPeerSyncTimer); partyPeerSyncTimer = null; }
   if (partyFgResumeTimer) { clearTimeout(partyFgResumeTimer); partyFgResumeTimer = null; }
@@ -13637,6 +13947,7 @@ async function leaveWatchParty(silent = false) {
   partySendHello = null;
   partySendFriendReq = null;
   partyCode = "";
+  partySelfId = "";
   partyIsHost = false;
   partyHostEpoch = 0;
   partyAllowGuestControls = false;
@@ -14536,6 +14847,82 @@ function isFriendOnline(secret) {
   return Boolean(friendRooms.get(secret)?.verifiedPeers?.size > 0);
 }
 
+function dismissFriendBannerIfMatches({ secret = "", roomCode = "" } = {}) {
+  const el = document.getElementById("friendActionBanner");
+  if (!el || el.classList.contains("hidden") || !activeFriendBannerMeta) return;
+  const matchSecret = Boolean(secret && activeFriendBannerMeta.secret === secret);
+  const matchRoom = Boolean(roomCode && activeFriendBannerMeta.roomCode && activeFriendBannerMeta.roomCode === String(roomCode).toUpperCase());
+  if (matchSecret || matchRoom) {
+    el.classList.add("hidden");
+    clearTimeout(el._hideTimer);
+    activeFriendBannerMeta = null;
+  }
+}
+
+function markFriendInvitesExpired(secret, roomCode = "", onlyMine = false) {
+  if (!secret) return false;
+  const scopeKey = getActiveFriendScopeKey();
+  const map = loadAllFriendMessages();
+  const key = getFriendMsgBucketKey(secret, scopeKey);
+  const arr = Array.isArray(map[key]) ? map[key] : (Array.isArray(map[secret]) ? map[secret] : null);
+  if (!arr || !arr.length) return false;
+  const targetCode = roomCode ? String(roomCode).toUpperCase() : "";
+  let changed = false;
+  arr.forEach(m => {
+    if (!m || !m.inviteCode) return;
+    if (onlyMine && m.from !== "me") return;
+    if (!onlyMine && roomCode && m.inviteCode !== targetCode) return;
+    if (!onlyMine && !roomCode && m.from !== "them") return;
+    if (!m.inviteExpired || m.pending) {
+      m.inviteExpired = true;
+      m.pending = false;
+      changed = true;
+    }
+  });
+  if (changed) {
+    map[key] = arr;
+    if (map[secret] && key !== secret) delete map[secret];
+    saveAllFriendMessages(map);
+    refreshFriendUIIfOpen(secret);
+  }
+  return changed;
+}
+
+function markAllFriendInvitesForRoomExpired(roomCode) {
+  const code = String(roomCode || "").toUpperCase();
+  if (!code) return;
+  const friends = loadWatchPartyFriends();
+  friends.forEach(f => {
+    if (f?.secret) markFriendInvitesExpired(f.secret, code, false);
+  });
+}
+
+function broadcastInviteCancelForRoom(roomCode) {
+  const code = String(roomCode || "").toUpperCase();
+  if (!code) return;
+  const friends = loadWatchPartyFriends();
+  const myName = getPartyDisplayName() || activeProfile?.name || "Friend";
+  friends.forEach(f => {
+    if (!f?.secret) return;
+    markFriendInvitesExpired(f.secret, code, true);
+    const slot = friendRooms.get(f.secret);
+    if (slot?.sendDm && slot.verifiedPeers.size > 0) {
+      try {
+        slot.sendDm({
+          id: `invc_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
+          type: "invite_cancel",
+          senderId: slot.selfId || "",
+          name: myName,
+          deviceId: getPartyDeviceId(),
+          friendSelfId: slot.myFriendSelfId || getFriendSelfId(),
+          roomCode: code,
+          ts: Date.now()
+        }, Array.from(slot.verifiedPeers));
+      } catch (e) {}
+    }
+  });
+}
+
 function flushPendingFriendMessages(secret, slot) {
   if (!secret || !slot?.sendDm || slot.verifiedPeers.size === 0) return;
   const scopeKey = slot.scopeKey || getActiveFriendScopeKey();
@@ -14549,8 +14936,38 @@ function flushPendingFriendMessages(secret, slot) {
   const targetPids = Array.from(slot.verifiedPeers);
   const friend = findFriendBySecret(secret);
   let sentCount = 0;
+  let expiredCount = 0;
 
   pendingItems.forEach((m, idx) => {
+    if (m.inviteCode) {
+      const stillInRoom = Boolean(partyRoom && partyCode && partyCode === m.inviteCode);
+      if (!stillInRoom) {
+        m.pending = false;
+        m.inviteExpired = true;
+        expiredCount++;
+        return;
+      }
+      const payload = {
+        id: m.id || `inv_${m.ts || Date.now()}_${idx}`,
+        type: "invite",
+        senderId: slot.selfId || "",
+        name: m.name || getPartyDisplayName() || activeProfile?.name || "Friend",
+        deviceId: getPartyDeviceId(),
+        friendSelfId: slot.myFriendSelfId || getFriendSelfId(scopeKey),
+        roomCode: m.inviteCode,
+        title: m.inviteTitle || "",
+        text: m.text || `Invited to Watch Party (${m.inviteCode})`,
+        ts: Date.now(),
+        queued: true
+      };
+      setTimeout(() => {
+        try { slot.sendDm(payload, targetPids); } catch (e) {}
+      }, sentCount * 140);
+      m.pending = false;
+      sentCount++;
+      return;
+    }
+
     const payload = {
       id: m.id || `dm_${m.ts || Date.now()}_${idx}`,
       type: "msg",
@@ -14564,16 +14981,21 @@ function flushPendingFriendMessages(secret, slot) {
     };
     setTimeout(() => {
       try { slot.sendDm(payload, targetPids); } catch (e) {}
-    }, idx * 140);
+    }, sentCount * 140);
     m.pending = false;
     sentCount++;
   });
 
-  if (sentCount > 0) {
+  if (sentCount > 0 || expiredCount > 0) {
     map[key] = arr;
     if (map[secret] && key !== secret) delete map[secret];
     saveAllFriendMessages(map);
-    appendPartyLog("FRIENDS", `Delivered ${sentCount} queued DM(s) to ${friend?.name || secret.slice(-4)}`);
+    if (sentCount > 0) {
+      appendPartyLog("FRIENDS", `Delivered ${sentCount} queued item(s) to ${friend?.name || secret.slice(-4)}`);
+    }
+    if (expiredCount > 0) {
+      appendPartyLog("FRIENDS", `Cleared ${expiredCount} stale queued invite(s) for ${friend?.name || secret.slice(-4)}`);
+    }
     refreshFriendUIIfOpen(secret);
   }
 }
@@ -14657,6 +15079,8 @@ async function syncFriendRooms(forceReconnect = false) {
           if (removed || slot.verifiedPeers.size > 0 && slot.peers.size === 0) {
             if (slot.peers.size === 0) slot.verifiedPeers.clear();
             appendPartyLog("FRIENDS", `${friend.name} signaled offline/removed (peer=${pid})`);
+            markFriendInvitesExpired(friend.secret);
+            dismissFriendBannerIfMatches({ secret: friend.secret });
             updateWatchPartyFriendsBadge();
             refreshFriendUIIfOpen(friend.secret);
           }
@@ -14893,6 +15317,8 @@ async function syncFriendRooms(forceReconnect = false) {
         }
         if (removed) {
           appendPartyLog("FRIENDS", `${friend.name} went offline (peer=${pid})`);
+          markFriendInvitesExpired(friend.secret);
+          dismissFriendBannerIfMatches({ secret: friend.secret });
           updateWatchPartyFriendsBadge();
           refreshFriendUIIfOpen(friend.secret);
         }
@@ -14918,6 +15344,13 @@ function refreshFriendUIIfOpen(secret = "") {
 }
 
 function handleIncomingFriendDm(secret, data) {
+  if (data?.type === "invite_cancel") {
+    const cancelCode = String(data.roomCode || "").toUpperCase();
+    markFriendInvitesExpired(secret, cancelCode, false);
+    dismissFriendBannerIfMatches({ secret, roomCode: cancelCode });
+    appendPartyLog("FRIENDS", `Cleared cancelled invite for room ${cancelCode || "?"}`);
+    return;
+  }
   const friend = findFriendBySecret(secret);
   const senderName = String(data.name || friend?.name || "Friend").trim().slice(0, 24);
   if (friend && senderName && senderName !== friend.name) {
@@ -14951,11 +15384,14 @@ function handleIncomingFriendDm(secret, data) {
   }
 
   if (data.type === "invite" && msgEntry.inviteCode) {
+    if (partyRoom && partyCode === msgEntry.inviteCode) return;
     showFriendFloatingBanner({
       title: `${senderName} invited you to Watch Party`,
       sub: msgEntry.inviteTitle ? `Watching: ${msgEntry.inviteTitle}` : `Room ${msgEntry.inviteCode}`,
       actionLabel: "Join",
+      meta: { type: "invite", secret, roomCode: msgEntry.inviteCode },
       onAccept: () => {
+        markFriendInvitesExpired(secret, msgEntry.inviteCode, false);
         closeSheet();
         joinWatchParty(msgEntry.inviteCode, false);
       }
@@ -14965,7 +15401,8 @@ function handleIncomingFriendDm(secret, data) {
   }
 }
 
-function showFriendFloatingBanner({ title, sub = "", actionLabel = "Accept", onAccept }) {
+function showFriendFloatingBanner({ title, sub = "", actionLabel = "Accept", onAccept, meta = null }) {
+  activeFriendBannerMeta = meta || null;
   let el = document.getElementById("friendActionBanner");
   if (!el) {
     el = document.createElement("div");
@@ -14988,13 +15425,15 @@ function showFriendFloatingBanner({ title, sub = "", actionLabel = "Accept", onA
   el.querySelector("#friendBannerAcceptBtn").onclick = () => {
     el.classList.add("hidden");
     clearTimeout(el._hideTimer);
+    activeFriendBannerMeta = null;
     if (onAccept) onAccept();
   };
   el.querySelector("#friendBannerCloseBtn").onclick = () => {
     el.classList.add("hidden");
     clearTimeout(el._hideTimer);
+    activeFriendBannerMeta = null;
   };
-  el._hideTimer = setTimeout(() => el.classList.add("hidden"), 18000);
+  el._hideTimer = setTimeout(() => { el.classList.add("hidden"); activeFriendBannerMeta = null; }, 18000);
 }
 
 function sendFriendRequestToPeer(peerId) {
@@ -15206,20 +15645,24 @@ async function sendWatchPartyInviteToFriend(secret) {
     text: mediaTitle ? `Invited to Watch Party: ${mediaTitle} (${partyCode})` : `Invited to Watch Party (${partyCode})`,
     ts: Date.now()
   };
+  const isLiveInvite = Boolean(slot?.sendDm && slot.verifiedPeers.size > 0);
   appendFriendMessage(secret, {
     id: payload.id, from: "me", name: myName, text: payload.text, ts: payload.ts,
-    inviteCode: partyCode, inviteTitle: mediaTitle
+    inviteCode: partyCode, inviteTitle: mediaTitle,
+    ...(isLiveInvite ? {} : { pending: true })
   });
-  if (slot?.sendDm && slot.verifiedPeers.size > 0) {
+  if (isLiveInvite) {
     try {
       slot.sendDm(payload, Array.from(slot.verifiedPeers));
       appendPartyLog("FRIENDS", `Sent invite to ${friend.name} for room ${partyCode}`);
       showToast(`Invited ${friend.name} to room ${partyCode}!`);
+      refreshFriendUIIfOpen(secret);
       return;
     } catch (e) {}
   }
-  appendPartyLog("FRIENDS", `Invite queued locally — ${friend.name} offline`);
-  showToast(`${friend.name} is offline — share code ${partyCode} or try when they open Vanta.`, 3600);
+  appendPartyLog("FRIENDS", `Invite queued locally (pending) — ${friend.name} offline (room=${partyCode})`);
+  showToast(`${friend.name} is offline — invite queued while you're in ${partyCode}.`, 3400);
+  refreshFriendUIIfOpen(secret);
 }
 
 function sendDirectMessageToFriend(secret, text) {
@@ -15406,12 +15849,27 @@ function openFriendChatSheet(secret, opts = null) {
       bubble.style.cssText = `align-self:${mine ? "flex-end" : "flex-start"}; max-width:85%; background:${mine ? "rgba(99,102,241,0.3)" : "rgba(255,255,255,0.07)"}; border:1px solid ${mine ? "rgba(167,139,250,0.4)" : "var(--border)"}; border-radius:12px; padding:8px 11px; font-size:0.83rem; color:#f1f5f9;`;
       bubble.innerHTML = `<div>${escHtml(m.text)}</div>${mine && m.pending ? `<div style="font-size:0.68rem; color:var(--muted); margin-top:3px;">Pending · sends when online</div>` : ""}`;
       if (m.inviteCode && !mine) {
+        const inThisRoom = Boolean(partyRoom && partyCode === m.inviteCode);
+        const isExpired = Boolean(m.inviteExpired || (m.ts && (Date.now() - Number(m.ts)) > 30 * 60 * 1000));
         const jBtn = document.createElement("button");
         jBtn.type = "button";
-        jBtn.className = "btn-primary";
-        jBtn.style.cssText = "margin-top:6px; padding:5px 10px; font-size:0.74rem; width:100%;";
-        jBtn.textContent = `Join Room ${m.inviteCode}`;
-        jBtn.onclick = () => { activeFriendChatSecret = ""; closeSheet(); joinWatchParty(m.inviteCode, false); };
+        jBtn.className = (inThisRoom || isExpired) ? "btn-secondary" : "btn-primary";
+        jBtn.style.cssText = "margin-top:6px; padding:5px 10px; font-size:0.74rem; width:100%;" + (isExpired && !inThisRoom ? " opacity:0.65;" : "");
+        if (inThisRoom) {
+          jBtn.textContent = `In Room ${m.inviteCode}`;
+          jBtn.disabled = true;
+        } else if (isExpired) {
+          jBtn.textContent = `Invite Expired (${m.inviteCode})`;
+          jBtn.disabled = true;
+        } else {
+          jBtn.textContent = `Join Room ${m.inviteCode}`;
+          jBtn.onclick = () => {
+            markFriendInvitesExpired(secret, m.inviteCode, false);
+            activeFriendChatSecret = "";
+            closeSheet();
+            joinWatchParty(m.inviteCode, false);
+          };
+        }
         bubble.appendChild(jBtn);
       }
       log.appendChild(bubble);
