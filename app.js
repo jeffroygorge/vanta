@@ -7,7 +7,7 @@ if (typeof Promise.withResolvers !== "function") {
   };
 }
 
-const APP_VERSION = "v0.4.30";
+const APP_VERSION = "v0.4.31";
 
 // --- Persistent Crash Log Ring Buffer (survives iOS Jetsam reloads) ---
 const CRASH_LOG_KEY = "vanta_crash_log";
@@ -648,6 +648,7 @@ let rapidSeekTarget = null;
 let rapidSeekTs = 0;
 let isOfflineMode = !navigator.onLine;
 let isInPiP = false;
+let isAirPlaying = false;
 let pipSubTrackEl = null;
 let pipSubBlobUrl = null;
 let playbackSessionId = 0;
@@ -673,6 +674,11 @@ async function getMkvEngine() {
   return mkvEngineModule;
 }
 
+function clearVideoSourcesOnly(el = video) {
+  if (!el) return;
+  try { el.querySelectorAll("source").forEach(node => node.remove()); } catch (e) {}
+}
+
 async function destroyMkvPlayer() {
   clearTimeout(mkvNudgeTimer);
   mkvNudgeTimer = null;
@@ -686,6 +692,7 @@ async function destroyMkvPlayer() {
     activeMkvPlayer = null;
     try { await p.destroy(); } catch (e) {}
   }
+  clearVideoSourcesOnly(video);
   video.disableRemotePlayback = false;
 }
 
@@ -9310,6 +9317,7 @@ async function playOfflineDownload(record, opts = {}) {
       return;
     }
   } else {
+    clearVideoSourcesOnly(video);
     video.disableRemotePlayback = false;
     video.src = objectUrl;
     video.load();
@@ -9898,6 +9906,10 @@ function cleanupPiPSubTrack() {
   }
 }
 
+function isNativeSubSurfaceActive() {
+  return Boolean(isInPiP || isAirPlaying);
+}
+
 function enableNativePiPSubtitles() {
   cleanupPiPSubTrack();
   document.getElementById("subtitleOverlay").classList.add("hidden");
@@ -9926,7 +9938,7 @@ function enableNativePiPSubtitles() {
   trackEl.default = true;
   trackEl.src = pipSubBlobUrl;
   trackEl.addEventListener("load", () => {
-    if (isInPiP && trackEl.track) trackEl.track.mode = "showing";
+    if (isNativeSubSurfaceActive() && trackEl.track) trackEl.track.mode = "showing";
   });
   video.appendChild(trackEl);
   pipSubTrackEl = trackEl;
@@ -9945,8 +9957,24 @@ function handlePiPStateChange(active) {
   isInPiP = Boolean(active);
   const btn = document.getElementById("pipBtn");
   if (btn) btn.classList.toggle("pip-active", isInPiP);
-  if (isInPiP) {
+  if (isNativeSubSurfaceActive()) {
     enableNativePiPSubtitles();
+  } else {
+    disableNativePiPSubtitles();
+  }
+}
+
+function handleAirPlayStateChange(active) {
+  const next = Boolean(active);
+  if (next === isAirPlaying) return;
+  isAirPlaying = next;
+  const apBtn = document.getElementById("airplayBtn");
+  if (apBtn) apBtn.classList.toggle("pip-active", isAirPlaying);
+  if (isNativeSubSurfaceActive()) {
+    enableNativePiPSubtitles();
+    if (isAirPlaying && activeMkvPlayer?.hasAirplayFallback) {
+      showToast("AirPlay active (using MP4/HLS fallback)", 2800);
+    }
   } else {
     disableNativePiPSubtitles();
   }
@@ -10080,15 +10108,57 @@ function syncHudScrubberNow() {
   if (remTimeLabelEl) remTimeLabelEl.textContent = "-" + formatTime(Math.max(0, dur - cur));
 }
 
-function updatePlayerHudMeta(isMkvOverride = null) {
+function findAirplayFallbackStream(streams = allFoundStreams) {
+  if (!Array.isArray(streams) || !streams.length) return null;
+  const prefLang = getPreferredAudioLang();
+  const prefLangObj = LANGUAGE_LIST.find(l => l.code === prefLang);
+  const anyForeignRe = /(\bita\b|\bitalian\b|\bsubita\b|\bfrench\b|\bfre\b|\bvf\b|\bvff\b|\bvfi\b|\btruefrench\b|\bsubfrench\b|\bvostfr\b|\besp\b|\bspa\b|\bspanish\b|\blatino\b|\blatam\b|\blat\b|\bcastellano\b|\bger\b|\bgerman\b|\brus\b|\brussian\b|\bukr\b|\bukrainian\b|\bhin\b|\bhindi\b|\btam\b|\btamil\b|\btel\b|\btelugu\b|\bpor\b|\bportuguese\b|\bdublado\b|\bpol\b|\bpolish\b|\btur\b|\bturkish\b|\bjpn\b|\bjapanese\b|\bkor\b|\bkorean\b|\bchi\b|\bchinese\b|\bcze\b|\bczech\b|\bhun\b|\bhungarian\b|\bara\b|\barabic\b|\bdut\b|\bdutch\b|\bswe\b|\bswedish\b|\bnor\b|\bnorwegian\b|\bdan\b|\bdanish\b|\bfin\b|\bfinnish\b|\bgre\b|\bgreek\b|\brom\b|\bromanian\b|\bvie\b|\bvietnamese\b|\btha\b|\bthai\b|🇫🇷|🇪🇸|🇮🇹|🇩🇪|🇷🇺|🇺🇦|🇧🇷|🇵🇹|🇮🇳|🇵🇱|🇹🇷|🇲🇽|🇯🇵|🇰🇷|🇨🇳|🇳🇱|🇨🇿|🇭🇺|🇸🇪|🇳🇴|🇩🇰|🇫🇮|🇬🇷|🇷🇴)/i;
+
+  const isSafariAirplaySafe = s => {
+    if (!s?.url || s._isUncached || s._isConfirmedMkv) return false;
+    if (s._container !== "MP4" && s._container !== "HLS") return false;
+    const txt = `${s.name || ""} ${s.title || ""} ${s.description || ""} ${s._filename || ""}`;
+    if (s._container === "MP4") {
+      if (/\bdv\b|\bdovi\b|dolby[\s.-]?vision/i.test(txt)) return false;
+      if (/\bhev1\b|\bav1\b/i.test(txt)) return false;
+    }
+    return true;
+  };
+
+  const candidates = streams.filter(isSafariAirplaySafe);
+  if (!candidates.length) return null;
+
+  const langMatched = candidates.filter(s => {
+    if (prefLang === "any" || !prefLangObj?.streamRe) return true;
+    const txt = `${s.name || ""} ${s.title || ""} ${s.description || ""} ${s._filename || ""}`;
+    const matches = prefLangObj.streamRe.test(txt);
+    const foreign = anyForeignRe.test(txt);
+    return prefLang === "eng" ? (!foreign || matches) : matches;
+  });
+
+  const pool = langMatched.length ? langMatched : candidates;
+  const cachedFirst = pool.filter(s => s._isCached);
+  const best = (cachedFirst.length ? cachedFirst : pool)[0];
+  if (!best?.url) return null;
+  return {
+    url: best.url,
+    type: best._container === "HLS" ? "application/x-mpegURL" : "video/mp4",
+    stream: best
+  };
+}
+
+function updatePlayerHudMeta(isMkvOverride = null, hasAirplayFallbackOverride = null) {
   const badge = document.getElementById("playerQualityBadge");
   const airplayBtn = document.getElementById("airplayBtn");
   const isMkvActive = isMkvOverride !== null
     ? Boolean(isMkvOverride)
     : Boolean(activeMkvPlayer || (currentPlayingStream?._isConfirmedMkv && isMkvWasmSupported()));
+  const hasAirplayFallback = hasAirplayFallbackOverride !== null
+    ? Boolean(hasAirplayFallbackOverride)
+    : Boolean(activeMkvPlayer?.hasAirplayFallback);
 
   if (airplayBtn) {
-    airplayBtn.classList.toggle("hidden", isMkvActive);
+    airplayBtn.classList.toggle("hidden", isMkvActive && !hasAirplayFallback);
   }
 
   if (!badge) return;
@@ -10393,9 +10463,21 @@ async function playSpecificStream(stream, statusMsg, allowAutoFailover, streamOp
   if (stream._isConfirmedMkv && isMkvWasmSupported()) {
     const loadCtrl = new AbortController();
     mkvLoadAbortController = loadCtrl;
-    const preTimeoutMs = allowAutoFailover ? (playContext?.isLive ? LIVE_FAILOVER_MS : FAILOVER_MS) : MANUAL_HARD_TIMEOUT_MS;
+    const mkvStartAt = (!playContext?.isLive && resumeSeconds > 2) ? resumeSeconds : 0;
+    const streamSizeBytes = Number(stream._sizeBytes || stream.behaviorHints?.videoSize || 0);
+    const isLargeRemuxColdSeek = Boolean(mkvStartAt > 2 && streamSizeBytes >= 35 * 1073741824);
+    const airplayFallback = (!playContext?.isLive && !playContext?.isOffline) ? findAirplayFallbackStream(allFoundStreams) : null;
+    updatePlayerHudMeta(true, Boolean(airplayFallback));
+    if (airplayFallback) {
+      console.log(`[Vanta] Dual-source AirPlay fallback ready (${airplayFallback.stream._resText} ${airplayFallback.stream._container} via ${airplayFallback.stream._addon})`);
+    }
     const armMkvPreWatchdog = (phase = "probe") => {
       clearWatchdogs();
+      const timeoutMs = allowAutoFailover
+        ? (playContext?.isLive
+          ? LIVE_FAILOVER_MS
+          : ((phase === "first-fragment" && isLargeRemuxColdSeek) ? 22000 : FAILOVER_MS))
+        : MANUAL_HARD_TIMEOUT_MS;
       if (!allowAutoFailover) {
         watchdogNoticeTimer = setTimeout(() => {
           if (myAttempt !== streamAttemptId || mySession !== playbackSessionId) return;
@@ -10411,30 +10493,31 @@ async function playSpecificStream(stream, statusMsg, allowAutoFailover, streamOp
           streamQueueHadTimeout = true;
           try { loadCtrl.abort(); } catch (e) {}
           if (allowAutoFailover) {
-            console.warn(`[Vanta] MKV ${phase} timed out after ${preTimeoutMs}ms — trying next stream`);
+            console.warn(`[Vanta] MKV ${phase} timed out after ${timeoutMs}ms — trying next stream`);
             loaderStatus.textContent = "Loading...";
             tryNextStream();
           } else {
-            console.warn(`[Vanta] MKV manual ${phase} timed out after ${preTimeoutMs}ms`);
+            console.warn(`[Vanta] MKV manual ${phase} timed out after ${timeoutMs}ms`);
             loaderStatus.textContent = "Stream timed out. Try another stream or External Player.";
           }
         }
-      }, preTimeoutMs);
+      }, timeoutMs);
     };
     armMkvPreWatchdog("probe");
     try {
       const { createMkvPlayer } = await getMkvEngine();
       if (myAttempt !== streamAttemptId || mySession !== playbackSessionId || loadCtrl.signal.aborted) return;
       const proxy = localStorage.getItem("alder_proxy") || DEFAULT_PROXY;
-      const mkvStartAt = (!playContext?.isLive && resumeSeconds > 2) ? resumeSeconds : 0;
       const player = await createMkvPlayer(video, {
         url: stream.url,
         signal: loadCtrl.signal,
         proxyUrl: isDebridSafeMode() ? "" : proxy,
         knownLength: stream.behaviorHints?.videoSize || 0,
         probeTimeoutMs: allowAutoFailover ? 0 : MANUAL_HARD_TIMEOUT_MS,
-        preferredLang: (streamOpts.ignoreLangPref || !allowAutoFailover) ? "any" : getPreferredAudioLang(),
+        preferredLang: streamOpts.ignoreLangPref ? "any" : getPreferredAudioLang(),
         onLanguageMismatch: (allowAutoFailover && !streamOpts.ignoreLangPref && getPreferredAudioLang() !== "any") ? (() => {}) : null,
+        airplayFallbackUrl: airplayFallback?.url || "",
+        airplayFallbackType: airplayFallback?.type || "",
         onInitDone: () => {
           if (myAttempt === streamAttemptId && mySession === playbackSessionId) armMkvPreWatchdog("first-fragment");
         },
@@ -10625,6 +10708,7 @@ async function playSpecificStream(stream, statusMsg, allowAutoFailover, streamOp
   }
 
   const holdPausedNative = Boolean((streamOpts.keepPaused || keepPausedOnSwitch) && !playContext?.isLive);
+  clearVideoSourcesOnly(video);
   video.disableRemotePlayback = false;
   if (holdPausedNative) video.preload = "auto";
   video.src = stream.url;
@@ -11648,10 +11732,10 @@ function stopSubtitleRaf() {
 
 function startSubtitleRaf() {
   if (subtitleRafId !== null) return;
-  if (!parsedSubCues.length || video.paused || video.ended || isInPiP || playerOverlay.classList.contains("hidden")) return;
+  if (!parsedSubCues.length || video.paused || video.ended || isNativeSubSurfaceActive() || playerOverlay.classList.contains("hidden")) return;
   const tick = () => {
     subtitleRafId = null;
-    if (!parsedSubCues.length || video.paused || video.ended || isInPiP || playerOverlay.classList.contains("hidden")) return;
+    if (!parsedSubCues.length || video.paused || video.ended || isNativeSubSurfaceActive() || playerOverlay.classList.contains("hidden")) return;
     updateSubtitleOverlay();
     subtitleRafId = requestAnimationFrame(tick);
   };
@@ -11732,8 +11816,11 @@ async function applyExternalSubtitle(sub, silent = false, sessionId = null) {
     parsedSubCues = cues;
     activeSubId = sub.url || sub.id || "";
     activeSubLabel = getLanguageName(sub.lang || "On");
-    updateSubtitleOverlay();
-    startSubtitleRaf();
+    if (isNativeSubSurfaceActive()) enableNativePiPSubtitles();
+    else {
+      updateSubtitleOverlay();
+      startSubtitleRaf();
+    }
     if (!silent) showToast(`Loaded ${activeSubLabel} subtitles`);
     return true;
   } catch (e) {
@@ -11760,8 +11847,11 @@ function applyMkvEmbeddedSubtitle(sub, silent = false) {
   parsedSubCues = sub.cues;
   activeSubId = "mkv_" + (sub.id ?? sub.index ?? sub.label ?? "");
   activeSubLabel = sub.label || getLanguageName(sub.lang || sub.language || "Embedded");
-  updateSubtitleOverlay();
-  startSubtitleRaf();
+  if (isNativeSubSurfaceActive()) enableNativePiPSubtitles();
+  else {
+    updateSubtitleOverlay();
+    startSubtitleRaf();
+  }
   if (!silent) showToast(`Loaded ${activeSubLabel} subtitles`);
 }
 
@@ -11790,7 +11880,7 @@ function updateSubtitleOverlay() {
   const wrap = subtitleOverlayEl;
   const textEl = subtitleTextEl;
   if (!wrap || !textEl) return;
-  if (isInPiP) {
+  if (isNativeSubSurfaceActive()) {
     if (lastRenderedSubText !== "") { lastRenderedSubText = ""; wrap.classList.add("hidden"); }
     return;
   }
@@ -11854,7 +11944,8 @@ function adjustSubtitleOffset(delta) {
   subtitleOffsetSec = delta === 0 ? 0 : Math.round((subtitleOffsetSec + delta) * 10) / 10;
   const lbl = document.getElementById("subOffsetValue");
   if (lbl) lbl.textContent = `${subtitleOffsetSec >= 0 ? "+" : ""}${subtitleOffsetSec.toFixed(1)}s`;
-  updateSubtitleOverlay();
+  if (isNativeSubSurfaceActive()) enableNativePiPSubtitles();
+  else updateSubtitleOverlay();
 }
 
 function applyOfflineSubtitle(sub, silent = false) {
@@ -12226,7 +12317,7 @@ video.addEventListener("timeupdate", () => {
 
 video.addEventListener("error", () => {
   if (playContext?.sessionId && playContext.sessionId !== playbackSessionId) return;
-  if (!video.getAttribute("src")) return;
+  if (!video.getAttribute("src") && !video.querySelector("source")) return;
   const errCode = video.error?.code;
   const errMsg = video.error?.message || "";
   const wasMkv = Boolean(activeMkvPlayer);
@@ -12387,7 +12478,10 @@ video.addEventListener("webkitpresentationmodechanged", () => {
   handlePiPStateChange(video.webkitPresentationMode === "picture-in-picture");
 });
 video.addEventListener("webkitendfullscreen", () => {
-  if (!isInPiP) disableNativePiPSubtitles();
+  if (!isNativeSubSurfaceActive()) disableNativePiPSubtitles();
+});
+video.addEventListener("webkitcurrentplaybacktargetiswirelesschanged", () => {
+  handleAirPlayStateChange(Boolean(video.webkitCurrentPlaybackTargetIsWireless));
 });
 video.addEventListener("enterpictureinpicture", () => handlePiPStateChange(true));
 video.addEventListener("leavepictureinpicture", () => handlePiPStateChange(false));
@@ -12435,9 +12529,12 @@ async function closePlayer() {
   const syncPromise = syncProgressToStremio(true);
   playContext = null;
   currentPlayingStream = null;
+  isAirPlaying = false;
+  document.getElementById("airplayBtn")?.classList.remove("pip-active");
   await destroyMkvPlayer();
   video.pause();
   video.playbackRate = 1;
+  clearVideoSourcesOnly(video);
   video.removeAttribute("src");
   video.load();
   clearSubtitles();

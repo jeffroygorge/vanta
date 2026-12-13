@@ -1,4 +1,4 @@
-// mkv-engine.js (v0.4.30 — Fast Seek Abort, Non-Blocking Remux Seek & Safe GOP Eviction)
+// mkv-engine.js (v0.4.31 — Dual-Source AirPlay Fallback + Wall-Clock Freeze Watchdog)
 
 const MEDIABUNNY_URLS = [
   new URL("./mediabunny/mediabunny.min.mjs", import.meta.url).href,
@@ -34,6 +34,45 @@ const corsBlockedHosts = new Set();
 
 export function isMkvWasmSupported() {
   return Boolean(window.ManagedMediaSource || window.MediaSource);
+}
+
+function clearVideoSourceChildren(videoEl) {
+  if (!videoEl) return;
+  try {
+    videoEl.querySelectorAll("source").forEach(el => el.remove());
+  } catch {}
+}
+
+function isMediaSourceAttached(videoEl, msObjectUrl) {
+  if (!videoEl || !msObjectUrl) return false;
+  if (videoEl.src === msObjectUrl) return true;
+  try {
+    return Array.from(videoEl.querySelectorAll("source")).some(s => s.src === msObjectUrl);
+  } catch {
+    return false;
+  }
+}
+
+function attachMediaSourceToVideo(videoEl, msObjectUrl, airplayUrl = "", airplayType = "") {
+  clearVideoSourceChildren(videoEl);
+  if (airplayUrl) {
+    // WebKit ManagedMediaSource + AirPlay: omit video.src and mount <source> children so Safari
+    // plays Source #1 (local ManagedMediaSource) and hands Source #2 (MP4/HLS) to AirPlay targets.
+    videoEl.disableRemotePlayback = false;
+    videoEl.removeAttribute("src");
+    const msSrcEl = document.createElement("source");
+    msSrcEl.type = "video/mp4";
+    msSrcEl.src = msObjectUrl;
+    const apSrcEl = document.createElement("source");
+    apSrcEl.type = airplayType || (/\.m3u8(\?|$)/i.test(airplayUrl) ? "application/x-mpegURL" : "video/mp4");
+    apSrcEl.src = airplayUrl;
+    videoEl.appendChild(msSrcEl);
+    videoEl.appendChild(apSrcEl);
+    videoEl.load();
+  } else {
+    videoEl.disableRemotePlayback = true;
+    videoEl.src = msObjectUrl;
+  }
 }
 
 const OPENSUB_HASH_CHUNK = 65536;
@@ -1248,6 +1287,8 @@ async function createMediabunnyMkvPlayer(videoEl, opts, byteSource, abortCtrl) {
     preferredLang = "eng",
     startAt = 0,
     probeTimeoutMs = 0,
+    airplayFallbackUrl = "",
+    airplayFallbackType = "",
     onLanguageMismatch = null,
     onInitDone = null,
     onStatus = () => {},
@@ -1340,6 +1381,13 @@ async function createMediabunnyMkvPlayer(videoEl, opts, byteSource, abortCtrl) {
   let needsBgResumeCheck = false;
   let bgResumeTimer = null;
   let seekResumeIntent = null;
+  let isAirPlayWireless = Boolean(videoEl.webkitCurrentPlaybackTargetIsWireless);
+  let wallStallT = -1;
+  let wallStallSince = 0;
+  let wallStallNudgedT = -1;
+  let freezeWatchTimer = null;
+  let waitingLogTimer = null;
+  let waitingStartedAt = 0;
 
   const resetFrameFreezeWatch = () => {
     lastFrameCheckVideoT = -1;
@@ -1858,7 +1906,6 @@ async function createMediabunnyMkvPlayer(videoEl, opts, byteSource, abortCtrl) {
     lastEvictCutoff = 0;
     resetFrameFreezeWatch();
     mediaSource = new MS();
-    videoEl.disableRemotePlayback = true;
     if (msUrl) { URL.revokeObjectURL(msUrl); msUrl = null; }
     msUrl = URL.createObjectURL(mediaSource);
 
@@ -1889,14 +1936,26 @@ async function createMediabunnyMkvPlayer(videoEl, opts, byteSource, abortCtrl) {
     });
 
     if (stopped || abortCtrl.signal.aborted) throw new DOMException("Aborted", "AbortError");
-    videoEl.src = msUrl;
+    attachMediaSourceToVideo(videoEl, msUrl, airplayFallbackUrl, airplayFallbackType);
     await withTimeout(openPromise, 10000, "MSE_OPEN_TIMEOUT");
     if (stopped || abortCtrl.signal.aborted) throw new DOMException("Aborted", "AbortError");
-    mediaSource.addEventListener("startstreaming", () => pump());
+    const mountedMs = mediaSource;
+    mountedMs.addEventListener("startstreaming", () => {
+      if (stopped || mediaSource !== mountedMs || isAirPlayWireless) return;
+      pump();
+    });
+    mountedMs.addEventListener("endstreaming", () => {
+      if (stopped || mediaSource !== mountedMs) return;
+      console.log(`[MKV:MB] ManagedMediaSource endstreaming (t=${(videoEl.currentTime || 0).toFixed(1)}s, ahead=${bufferedAhead().toFixed(1)}s, rs=${videoEl.readyState})`);
+    });
+    mountedMs.addEventListener("sourceclose", () => {
+      if (stopped || seeking || mediaSource !== mountedMs) return;
+      console.warn(`[MKV:MB] ManagedMediaSource sourceclose (t=${(videoEl.currentTime || 0).toFixed(1)}s, rs=${videoEl.readyState}, airplay=${isAirPlayWireless})`);
+    });
   };
 
   const pump = () => {
-    if (pumping || stopped || seeking || !output || !sourceBuffer) return;
+    if (pumping || stopped || seeking || isAirPlayWireless || !output || !sourceBuffer) return;
     pumping = true;
     pumpPromise = (async () => {
       try {
@@ -2143,7 +2202,7 @@ async function createMediabunnyMkvPlayer(videoEl, opts, byteSource, abortCtrl) {
   };
 
   const onSeeking = () => {
-    if (!isMsUsable()) return;
+    if (isAirPlayWireless || !isMsUsable()) return;
     const target = videoEl.currentTime;
 
     if (coldSeekTarget !== null && Math.abs(target - coldSeekTarget) < 0.35) {
@@ -2199,7 +2258,7 @@ async function createMediabunnyMkvPlayer(videoEl, opts, byteSource, abortCtrl) {
   };
 
   const recoverFromNetworkDrop = async () => {
-    if (recoveringPump || stopped || seeking || !isMsUsable()) return;
+    if (recoveringPump || stopped || seeking || isAirPlayWireless || !isMsUsable()) return;
     if (!byteSource.file && typeof navigator !== "undefined" && navigator.onLine === false) return;
     const shouldResume = !videoEl.paused;
     recoveringPump = true;
@@ -2323,13 +2382,103 @@ async function createMediabunnyMkvPlayer(videoEl, opts, byteSource, abortCtrl) {
     return false;
   };
 
+  const clearWaitingLogTimer = () => {
+    if (waitingLogTimer) { clearTimeout(waitingLogTimer); waitingLogTimer = null; }
+    waitingStartedAt = 0;
+  };
+
   const onWaiting = () => {
-    if (stopped || seeking) return;
+    if (stopped || seeking || isAirPlayWireless) return;
+    if (!waitingLogTimer) {
+      waitingStartedAt = Date.now();
+      waitingLogTimer = setTimeout(() => {
+        waitingLogTimer = null;
+        if (stopped || seeking || isAirPlayWireless || videoEl.paused) return;
+        const waitedMs = waitingStartedAt ? (Date.now() - waitingStartedAt) : 2500;
+        console.warn(`[MKV:MB] Waiting stall (${waitedMs}ms at t=${(videoEl.currentTime || 0).toFixed(1)}s, rs=${videoEl.readyState}, buf=${formatBuffered()}, ahead=${bufferedAhead().toFixed(1)}s, pump=${pumping}, flt=${byteSource.inFlightReads}, ms=${mediaSource?.readyState || "none"}, stream=${mediaSource?.streaming})`);
+      }, 2500);
+    }
     if (bridgeMicroGapIfStalled("waiting")) return;
     if (!pumping && !pumpNeedsRecovery && isMsOpen() && bufferedAhead() < 12) pump();
   };
 
+  const onAirPlayWirelessChange = () => {
+    if (stopped) return;
+    const nowWireless = Boolean(videoEl.webkitCurrentPlaybackTargetIsWireless);
+    if (nowWireless === isAirPlayWireless) return;
+    isAirPlayWireless = nowWireless;
+    clearWaitingLogTimer();
+    wallStallT = -1;
+    wallStallSince = 0;
+    if (isAirPlayWireless) {
+      console.log(`[MKV:MB] AirPlay wireless active — pausing local MKV pump (t=${(videoEl.currentTime || 0).toFixed(1)}s)`);
+      byteSource.setPrefetchPaused(true);
+      byteSource.cancelInFlightReads?.();
+    } else {
+      console.log(`[MKV:MB] AirPlay wireless ended — resuming local MKV (t=${(videoEl.currentTime || 0).toFixed(1)}s, ms=${mediaSource?.readyState || "none"})`);
+      byteSource.setPrefetchPaused(false);
+      if (!videoEl.ended) {
+        if (isMsOpen() && isTimeBuffered(videoEl.currentTime || 0)) {
+          pump();
+        } else {
+          recoverFromNetworkDrop();
+        }
+      }
+    }
+  };
+
+  const startWallClockFreezeWatchdog = () => {
+    if (freezeWatchTimer) clearInterval(freezeWatchTimer);
+    wallStallT = -1;
+    wallStallSince = 0;
+    wallStallNudgedT = -1;
+    freezeWatchTimer = setInterval(() => {
+      if (stopped) { clearInterval(freezeWatchTimer); freezeWatchTimer = null; return; }
+      if (videoEl.paused || seeking || recoveringPump || isAirPlayWireless || document.hidden || videoEl.ended) {
+        wallStallT = -1;
+        wallStallSince = 0;
+        return;
+      }
+      const curT = videoEl.currentTime || 0;
+      if (wallStallT < 0 || Math.abs(curT - wallStallT) >= 0.15) {
+        wallStallT = curT;
+        wallStallSince = Date.now();
+        return;
+      }
+      const stalledMs = Date.now() - wallStallSince;
+      if (stalledMs < 4500) return;
+
+      const ahead = bufferedAhead();
+      console.warn(`[MKV:MB] Wall-clock stall (${stalledMs}ms at t=${curT.toFixed(1)}s, rs=${videoEl.readyState}, ms=${mediaSource?.readyState || "none"}, stream=${mediaSource?.streaming}, buf=${formatBuffered()}, ahead=${ahead.toFixed(1)}s, pump=${pumping}, flt=${byteSource.inFlightReads})`);
+      wallStallSince = Date.now();
+
+      if (ahead >= 1.5 && (Date.now() - lastFreezeRecoverAt) > 8000) {
+        if (wallStallNudgedT < 0 || Math.abs(curT - wallStallNudgedT) >= 1.5) {
+          wallStallNudgedT = curT;
+          const nudged = curT + 0.08;
+          console.warn(`[MKV:MB] Nudging stalled playhead ${curT.toFixed(2)}s -> ${nudged.toFixed(2)}s`);
+          coldSeekTarget = nudged;
+          try { videoEl.currentTime = nudged; } catch {}
+          videoEl.play().catch(() => {});
+        } else {
+          lastFreezeRecoverAt = Date.now();
+          wallStallNudgedT = -1;
+          console.warn(`[MKV:MB] Nudge did not clear stall at ${curT.toFixed(1)}s — remounting MediaSource`);
+          recoverFromNetworkDrop();
+        }
+      } else if (ahead < 1.5) {
+        if (pumpNeedsRecovery) {
+          recoverFromNetworkDrop();
+        } else if (!pumping && isMsOpen()) {
+          pump();
+        }
+      }
+    }, 2000);
+  };
+
   const onTimeUpdate = () => {
+    clearWaitingLogTimer();
+    if (isAirPlayWireless) return;
     if (coldSeekTarget !== null && Math.abs((videoEl.currentTime || 0) - coldSeekTarget) > 0.5) {
       coldSeekTarget = null;
     }
@@ -2384,10 +2533,15 @@ async function createMediabunnyMkvPlayer(videoEl, opts, byteSource, abortCtrl) {
     videoEl.removeEventListener("seeking", onSeeking);
     videoEl.removeEventListener("timeupdate", onTimeUpdate);
     videoEl.removeEventListener("waiting", onWaiting);
+    videoEl.removeEventListener("playing", clearWaitingLogTimer);
+    videoEl.removeEventListener("pause", clearWaitingLogTimer);
     videoEl.removeEventListener("play", onPlayResumeCheck);
+    videoEl.removeEventListener("webkitcurrentplaybacktargetiswirelesschanged", onAirPlayWirelessChange);
     window.removeEventListener("online", onOnline);
     document.removeEventListener("visibilitychange", onVisibilityChange);
     clearBgResumeTimer();
+    clearWaitingLogTimer();
+    if (freezeWatchTimer) { clearInterval(freezeWatchTimer); freezeWatchTimer = null; }
     if (seekDebounceTimer) { clearTimeout(seekDebounceTimer); seekDebounceTimer = null; }
     if (postSeekWatchTimer) { clearTimeout(postSeekWatchTimer); postSeekWatchTimer = null; }
     stagedFrag = null;
@@ -2397,8 +2551,9 @@ async function createMediabunnyMkvPlayer(videoEl, opts, byteSource, abortCtrl) {
     try { input?.dispose?.(); } catch {}
     input = null;
     if (msUrl) {
-      if (videoEl.src === msUrl) {
+      if (isMediaSourceAttached(videoEl, msUrl)) {
         videoEl.pause();
+        clearVideoSourceChildren(videoEl);
         videoEl.removeAttribute("src");
         videoEl.load();
       }
@@ -2599,10 +2754,14 @@ async function createMediabunnyMkvPlayer(videoEl, opts, byteSource, abortCtrl) {
     videoEl.addEventListener("seeking", onSeeking);
     videoEl.addEventListener("timeupdate", onTimeUpdate);
     videoEl.addEventListener("waiting", onWaiting);
+    videoEl.addEventListener("playing", clearWaitingLogTimer);
+    videoEl.addEventListener("pause", clearWaitingLogTimer);
     videoEl.addEventListener("play", onPlayResumeCheck);
+    videoEl.addEventListener("webkitcurrentplaybacktargetiswirelesschanged", onAirPlayWirelessChange);
     window.addEventListener("online", onOnline);
     document.addEventListener("visibilitychange", onVisibilityChange);
-    pump();
+    startWallClockFreezeWatchdog();
+    if (!isAirPlayWireless) pump();
 
     const getAudioTracks = () => audioTracks.map(({ track, ...rest }) => ({
       ...rest,
@@ -2700,7 +2859,7 @@ async function createMediabunnyMkvPlayer(videoEl, opts, byteSource, abortCtrl) {
       output: { duration: mediaDuration, videoMimeType: videoCodecStr, audioMimeType: activeAudioCodecStr }
     };
 
-    return { destroy, info, subtitles: [], mime: activeMime, getAudioTracks, switchAudioTrack, getStats };
+    return { destroy, info, subtitles: [], mime: activeMime, hasAirplayFallback: Boolean(airplayFallbackUrl), getAudioTracks, switchAudioTrack, getStats };
   } catch (err) {
     // Clean up Mediabunny resources without aborting the shared abortCtrl if createMkvPlayer() can fall back to libav-wasm
     const willFallback =
@@ -2718,16 +2877,22 @@ async function createMediabunnyMkvPlayer(videoEl, opts, byteSource, abortCtrl) {
     videoEl.removeEventListener("seeking", onSeeking);
     videoEl.removeEventListener("timeupdate", onTimeUpdate);
     videoEl.removeEventListener("waiting", onWaiting);
+    videoEl.removeEventListener("playing", clearWaitingLogTimer);
+    videoEl.removeEventListener("pause", clearWaitingLogTimer);
     videoEl.removeEventListener("play", onPlayResumeCheck);
+    videoEl.removeEventListener("webkitcurrentplaybacktargetiswirelesschanged", onAirPlayWirelessChange);
     window.removeEventListener("online", onOnline);
     document.removeEventListener("visibilitychange", onVisibilityChange);
     clearBgResumeTimer();
+    clearWaitingLogTimer();
+    if (freezeWatchTimer) { clearInterval(freezeWatchTimer); freezeWatchTimer = null; }
     await closeRemuxSession();
     try { input?.dispose?.(); } catch {}
     input = null;
     if (msUrl) {
-      if (videoEl.src === msUrl) {
+      if (isMediaSourceAttached(videoEl, msUrl)) {
         videoEl.pause();
+        clearVideoSourceChildren(videoEl);
         videoEl.removeAttribute("src");
         videoEl.load();
       }
@@ -2752,6 +2917,8 @@ async function createLibavMkvPlayer(videoEl, opts, byteSource, abortCtrl) {
     preferredLang = "eng",
     startAt = 0,
     probeTimeoutMs = 0,
+    airplayFallbackUrl = "",
+    airplayFallbackType = "",
     onLanguageMismatch = null,
     onInitDone = null,
     onStatus = () => {},
@@ -2771,6 +2938,7 @@ async function createLibavMkvPlayer(videoEl, opts, byteSource, abortCtrl) {
   let pumpPromise = Promise.resolve();
   let stopped = false;
   let seeking = false;
+  let isAirPlayWireless = Boolean(videoEl.webkitCurrentPlaybackTargetIsWireless);
 
   let audioTracks = [];
   let activeAudioStreamIndex = null;
@@ -2979,7 +3147,7 @@ async function createLibavMkvPlayer(videoEl, opts, byteSource, abortCtrl) {
   };
 
   const pump = () => {
-    if (pumping || stopped || seeking || !remuxer || !sourceBuffer) return;
+    if (pumping || stopped || seeking || isAirPlayWireless || !remuxer || !sourceBuffer) return;
     pumping = true;
     pumpPromise = (async () => {
       try {
@@ -3041,7 +3209,7 @@ async function createLibavMkvPlayer(videoEl, opts, byteSource, abortCtrl) {
   };
 
   const onSeeking = async () => {
-    if (!remuxer || !isMsOpen()) return;
+    if (isAirPlayWireless || !remuxer || !isMsOpen()) return;
     const target = videoEl.currentTime;
     if (isTimeBuffered(target)) {
       if (!pumping && bufferedAhead() < 12) pump();
@@ -3088,7 +3256,24 @@ async function createLibavMkvPlayer(videoEl, opts, byteSource, abortCtrl) {
     if (!pumping && bufferedAhead() < 12) pump();
   };
 
+  const onAirPlayWirelessChange = () => {
+    if (stopped) return;
+    const nowWireless = Boolean(videoEl.webkitCurrentPlaybackTargetIsWireless);
+    if (nowWireless === isAirPlayWireless) return;
+    isAirPlayWireless = nowWireless;
+    if (isAirPlayWireless) {
+      console.log(`[MKV:LIBAV] AirPlay wireless active — pausing local MKV pump`);
+      byteSource.setPrefetchPaused(true);
+      byteSource.cancelInFlightReads?.();
+    } else {
+      console.log(`[MKV:LIBAV] AirPlay wireless ended — resuming local MKV`);
+      byteSource.setPrefetchPaused(false);
+      if (!videoEl.ended && isMsOpen()) pump();
+    }
+  };
+
   const onTimeUpdate = () => {
+    if (isAirPlayWireless) return;
     if (!pumping && !stopped && !seeking && bufferedAhead() < 12) pump();
   };
 
@@ -3109,6 +3294,7 @@ async function createLibavMkvPlayer(videoEl, opts, byteSource, abortCtrl) {
     videoEl.removeEventListener("seeking", onSeeking);
     videoEl.removeEventListener("timeupdate", onTimeUpdate);
     videoEl.removeEventListener("waiting", onWaiting);
+    videoEl.removeEventListener("webkitcurrentplaybacktargetiswirelesschanged", onAirPlayWirelessChange);
     try { await pumpPromise; } catch {}
     if (remuxer) {
       const r = remuxer;
@@ -3116,8 +3302,9 @@ async function createLibavMkvPlayer(videoEl, opts, byteSource, abortCtrl) {
       try { await Promise.race([r.destroy(), new Promise(r2 => setTimeout(r2, 1500))]); } catch {}
     }
     if (msUrl) {
-      if (videoEl.src === msUrl) {
+      if (isMediaSourceAttached(videoEl, msUrl)) {
         videoEl.pause();
+        clearVideoSourceChildren(videoEl);
         videoEl.removeAttribute("src");
         videoEl.load();
       }
@@ -3220,7 +3407,6 @@ async function createLibavMkvPlayer(videoEl, opts, byteSource, abortCtrl) {
     if (subtitles?.length) onSubtitles(subtitles);
 
     mediaSource = new MS();
-    videoEl.disableRemotePlayback = true;
     msUrl = URL.createObjectURL(mediaSource);
 
     const openPromise = new Promise((resolve, reject) => {
@@ -3245,10 +3431,10 @@ async function createLibavMkvPlayer(videoEl, opts, byteSource, abortCtrl) {
     });
 
     if (stopped || abortCtrl.signal.aborted) throw new DOMException("Aborted", "AbortError");
-    videoEl.src = msUrl;
+    attachMediaSourceToVideo(videoEl, msUrl, airplayFallbackUrl, airplayFallbackType);
     await withTimeout(openPromise, 10000, "MSE_OPEN_TIMEOUT");
     if (stopped || abortCtrl.signal.aborted) throw new DOMException("Aborted", "AbortError");
-    mediaSource.addEventListener("startstreaming", () => pump());
+    mediaSource.addEventListener("startstreaming", () => { if (!isAirPlayWireless) pump(); });
 
     if (Number.isFinite(startAt) && startAt > 2 && isMsOpen()) {
       try {
@@ -3279,7 +3465,8 @@ async function createLibavMkvPlayer(videoEl, opts, byteSource, abortCtrl) {
     videoEl.addEventListener("seeking", onSeeking);
     videoEl.addEventListener("timeupdate", onTimeUpdate);
     videoEl.addEventListener("waiting", onWaiting);
-    pump();
+    videoEl.addEventListener("webkitcurrentplaybacktargetiswirelesschanged", onAirPlayWirelessChange);
+    if (!isAirPlayWireless) pump();
 
     const getAudioTracks = () => audioTracks.map(t => ({ ...t, active: t.index === activeAudioStreamIndex }));
 
@@ -3347,7 +3534,7 @@ async function createLibavMkvPlayer(videoEl, opts, byteSource, abortCtrl) {
       mime: activeMime
     });
 
-    return { destroy, info, subtitles, mime: activeMime, getAudioTracks, switchAudioTrack, getStats };
+    return { destroy, info, subtitles, mime: activeMime, hasAirplayFallback: Boolean(airplayFallbackUrl), getAudioTracks, switchAudioTrack, getStats };
   } catch (err) {
     if (!abortCtrl.signal.aborted && err?.name !== "AbortError") {
       console.error(`[MKV:LIBAV] Aborted (${err?.code || err?.message}) after ${Math.round(performance.now() - byteSource.tStart)}ms | initReads=${byteSource.initReadCount} | initKB=${Math.round(byteSource.initBytesRead / 1024)} | lastRead=${byteSource.lastReadInfo}`);
