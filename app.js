@@ -7,7 +7,7 @@ if (typeof Promise.withResolvers !== "function") {
   };
 }
 
-const APP_VERSION = "v0.4.29";
+const APP_VERSION = "v0.4.30";
 
 // --- Persistent Crash Log Ring Buffer (survives iOS Jetsam reloads) ---
 const CRASH_LOG_KEY = "vanta_crash_log";
@@ -464,6 +464,7 @@ let accountSyncGen = 0;
 const VANTA_CLOUD_CONFIG_ID = "vanta:config:v1";
 const VANTA_CLOUD_CFG_TS_KEY = "vanta_cloud_cfg_ts";
 let masterCloudConfigCheckedForKey = "";
+let lastKnownMasterCloudCfg = null;
 let cloudConfigPushTimer = null;
 let streamAddons = [];
 let liveStreamAddons = [];
@@ -2057,25 +2058,45 @@ function decodeVantaCloudConfig(raw) {
   } catch (e) { return null; }
 }
 
-function buildVantaCloudConfigPayload(ts = Date.now()) {
+function buildVantaCloudConfigPayload(ts = Date.now(), preservedMasterCfg = null) {
+  const isMaster = isMasterProfileActive();
+  const baseMaster = (!isMaster && preservedMasterCfg && typeof preservedMasterCfg === "object")
+    ? preservedMasterCfg
+    : (!isMaster ? lastKnownMasterCloudCfg : null);
+  const proxyVal = (!isMaster && baseMaster && typeof baseMaster.proxy === "string")
+    ? baseMaster.proxy
+    : (localStorage.getItem("alder_proxy") || "").trim();
+  const debridSafeVal = (!isMaster && baseMaster && (baseMaster.debridSafe === "on" || baseMaster.debridSafe === "off"))
+    ? baseMaster.debridSafe
+    : (localStorage.getItem("vanta_debrid_safe") || "on");
+  const tmdbVal = (!isMaster && baseMaster && typeof baseMaster.tmdb === "string")
+    ? baseMaster.tmdb
+    : (localStorage.getItem("vanta_tmdb_key") || "").trim();
+  const startupPickerVal = (!isMaster && baseMaster && (baseMaster.startupPicker === "on" || baseMaster.startupPicker === "off"))
+    ? baseMaster.startupPicker
+    : (localStorage.getItem(STARTUP_PICKER_PREF_KEY) || "on");
+  const playbackDefaultsVal = (!isMaster && baseMaster?.playbackDefaults && typeof baseMaster.playbackDefaults === "object")
+    ? baseMaster.playbackDefaults
+    : {
+        res: localStorage.getItem("alder_res") || "1080p",
+        size: localStorage.getItem("vanta_stream_size") || "balanced",
+        lang: localStorage.getItem("alder_lang") || "eng",
+        subLang: getPreferredSubLang(),
+        autoSubs: localStorage.getItem("vanta_auto_subs") || "off",
+        autoNext: localStorage.getItem("vanta_autonext_sec") ?? "5"
+      };
   return {
     v: 1,
     updatedAt: ts,
-    proxy: (localStorage.getItem("alder_proxy") || "").trim(),
-    debridSafe: localStorage.getItem("vanta_debrid_safe") || "on",
-    tmdb: (localStorage.getItem("vanta_tmdb_key") || "").trim(),
-    startupPicker: localStorage.getItem(STARTUP_PICKER_PREF_KEY) || "on",
-    playbackDefaults: {
-      res: localStorage.getItem("alder_res") || "1080p",
-      size: localStorage.getItem("vanta_stream_size") || "balanced",
-      lang: localStorage.getItem("alder_lang") || "eng",
-      subLang: getPreferredSubLang(),
-      autoSubs: localStorage.getItem("vanta_auto_subs") || "off",
-      autoNext: localStorage.getItem("vanta_autonext_sec") ?? "5"
-    },
-    profileColors: getProfileColorsMap(),
-    friendsByProfile: getSyncableFriendsByProfile(),
-    friendSelfIds: getSyncableFriendSelfIds()
+    masterUpdatedAt: isMaster ? ts : Number(baseMaster?.masterUpdatedAt || baseMaster?.updatedAt || 0),
+    proxy: proxyVal,
+    debridSafe: debridSafeVal,
+    tmdb: tmdbVal,
+    startupPicker: startupPickerVal,
+    playbackDefaults: playbackDefaultsVal,
+    profileColors: { ...(baseMaster?.profileColors || {}), ...getProfileColorsMap() },
+    friendsByProfile: { ...(baseMaster?.friendsByProfile || {}), ...getSyncableFriendsByProfile() },
+    friendSelfIds: { ...(baseMaster?.friendSelfIds || {}), ...getSyncableFriendSelfIds() }
   };
 }
 
@@ -2091,14 +2112,17 @@ function hasMeaningfulLocalCloudConfig() {
 
 function applyVantaCloudConfig(cfg) {
   if (!cfg || typeof cfg !== "object") return false;
+  lastKnownMasterCloudCfg = cfg;
   const localTs = Number(localStorage.getItem(VANTA_CLOUD_CFG_TS_KEY) || 0);
   const cloudTs = Number(cfg.updatedAt || 0);
   const isFreshDevice = localTs === 0;
+  const isSecondary = !isMasterProfileActive();
   const localProxyEmpty = !(localStorage.getItem("alder_proxy") || "").trim();
   const cloudHasProxy = Boolean(cfg.proxy && /^https?:\/\//i.test(String(cfg.proxy).trim()));
   let changed = false;
 
-  if (cloudTs > localTs || (localProxyEmpty && cloudHasProxy)) {
+  // Secondary profiles cannot edit Master network/Safe Mode settings, so Master's cloud values are always authoritative
+  if (isSecondary || cloudTs > localTs || (localProxyEmpty && cloudHasProxy)) {
     if (typeof cfg.proxy === "string" && (!cfg.proxy || /^https?:\/\//i.test(cfg.proxy.trim()))) {
       const normP = normalizeProxyUrl(cfg.proxy.trim());
       if (normP !== (localStorage.getItem("alder_proxy") || "")) {
@@ -2177,10 +2201,30 @@ function applyVantaCloudConfig(cfg) {
 async function pushVantaCloudConfigNow() {
   const mKey = masterAuthKey || authKey;
   if (!navigator.onLine || !mKey) return;
+  if (cloudConfigPushTimer) {
+    clearTimeout(cloudConfigPushTimer);
+    cloudConfigPushTimer = null;
+  }
+  let preservedMasterCfg = lastKnownMasterCloudCfg;
+  if (!isMasterProfileActive()) {
+    try {
+      const mItems = await stremioPost("datastoreGet", { authKey: mKey, collection: "libraryItem", all: true });
+      const rec = (mItems || []).find(i => i && i._id === VANTA_CLOUD_CONFIG_ID);
+      const latestMasterCfg = rec ? decodeVantaCloudConfig(rec.background) : null;
+      if (latestMasterCfg) {
+        preservedMasterCfg = latestMasterCfg;
+        lastKnownMasterCloudCfg = latestMasterCfg;
+      }
+    } catch (e) {}
+  }
   const ts = Date.now();
-  try { localStorage.setItem(VANTA_CLOUD_CFG_TS_KEY, String(ts)); } catch (e) {}
+  if (isMasterProfileActive()) {
+    try { localStorage.setItem(VANTA_CLOUD_CFG_TS_KEY, String(ts)); } catch (e) {}
+  }
   const nowIso = new Date(ts).toISOString();
-  const payloadStr = encodeVantaCloudConfig(buildVantaCloudConfigPayload(ts));
+  const payloadObj = buildVantaCloudConfigPayload(ts, preservedMasterCfg);
+  lastKnownMasterCloudCfg = payloadObj;
+  const payloadStr = encodeVantaCloudConfig(payloadObj);
   const record = {
     _id: VANTA_CLOUD_CONFIG_ID,
     name: "Vanta Sync",
@@ -2884,6 +2928,9 @@ async function handleAuth() {
   errEl.textContent = "";
 
   if (authKey) {
+    if (isMasterProfileActive() && (cloudConfigPushTimer || hasMeaningfulLocalCloudConfig())) {
+      await pushVantaCloudConfigNow();
+    }
     await syncAccount();
     switchTab("home");
     return;
@@ -3199,13 +3246,17 @@ async function syncAccount() {
   const mySyncGen = ++accountSyncGen;
   const syncKey = authKey;
   try {
-    const [addonRes, libItems] = await Promise.all([
+    const needSeparateMasterLib = Boolean(masterAuthKey && masterAuthKey !== syncKey);
+    const [addonRes, libItems, masterLibItems] = await Promise.all([
       stremioPost("addonCollectionGet", {
         type: "AddonCollectionGet",
         authKey: syncKey,
         update: true
       }),
-      stremioPost("datastoreGet", { authKey: syncKey, collection: "libraryItem", all: true })
+      stremioPost("datastoreGet", { authKey: syncKey, collection: "libraryItem", all: true }),
+      needSeparateMasterLib
+        ? stremioPost("datastoreGet", { authKey: masterAuthKey, collection: "libraryItem", all: true }).catch(() => null)
+        : Promise.resolve(null)
     ]);
     if (mySyncGen !== accountSyncGen || syncKey !== authKey) return;
 
@@ -3282,11 +3333,9 @@ async function syncAccount() {
     if (!masterAuthKey || masterAuthKey === syncKey) {
       masterCloudConfigCheckedForKey = masterAuthKey || syncKey;
       pullVantaCloudConfigFromItems(libItems);
-    } else if (masterCloudConfigCheckedForKey !== masterAuthKey) {
+    } else if (Array.isArray(masterLibItems)) {
       masterCloudConfigCheckedForKey = masterAuthKey;
-      stremioPost("datastoreGet", { authKey: masterAuthKey, collection: "libraryItem", all: true })
-        .then(mItems => { if (authKey) pullVantaCloudConfigFromItems(mItems); })
-        .catch(() => {});
+      pullVantaCloudConfigFromItems(masterLibItems);
     }
 
     const cw = valid

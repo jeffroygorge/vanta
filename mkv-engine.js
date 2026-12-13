@@ -1,4 +1,4 @@
-// mkv-engine.js (v0.4.29 — OpenSubtitles videoHash from Init Reads + Synced Resume)
+// mkv-engine.js (v0.4.30 — Fast Seek Abort, Non-Blocking Remux Seek & Safe GOP Eviction)
 
 const MEDIABUNNY_URLS = [
   new URL("./mediabunny/mediabunny.min.mjs", import.meta.url).href,
@@ -24,7 +24,7 @@ const MB_FRAGMENT_DURATION_SEC = 2.0;    // ~2s fMP4 fragments from Mediabunny
 const HEAVY_CHUNK_KB = 10000;            // >= 10 MB fragments (~40 Mbps+) use compact forward buffer + background staging
 const STAGED_APPEND_AHEAD_SEC = 4.0;     // Append staged heavy chunk once <= 4s buffered ahead
 const ULTRA_HEAVY_CHUNK_KB = 14000;      // >= 14 MB fragments (50GB+ 4K remuxes) tighten eviction to stay under Safari's ~105 MB SourceBuffer quota
-const ULTRA_HEAVY_KEEP_BEHIND_SEC = 2.5; // Frees completed 15-20 MB GOPs promptly before the next heavy append
+const ULTRA_HEAVY_KEEP_BEHIND_SEC = 4.5; // Stays strictly behind active 3s 4K GOPs to prevent Safari buf=empty self-eviction
 const ULTRA_HEAVY_STAGED_AHEAD_SEC = 3.0; // Append staged >= 14 MB chunk once <= 3.0s buffered ahead
 const SEEK_DEBOUNCE_MS = 250;            // Debounce rapid unbuffered scrubs so only the final target fetches
 
@@ -388,9 +388,11 @@ function createDisposableRangeFetcher(abortCtrl, contentLength) {
   const onParentAbort = () => dispose();
   abortCtrl.signal.addEventListener("abort", onParentAbort, { once: true });
 
-  const fetchRange = (targetUrl, start, end, expectedSize) => {
+  const fetchRange = (targetUrl, start, end, expectedSize, reqSignal = null) => {
     if (workerUnavailable) return null;
-    if (abortCtrl.signal.aborted) return Promise.reject(new DOMException("Aborted", "AbortError"));
+    if (abortCtrl.signal.aborted || reqSignal?.aborted) {
+      return Promise.reject(new DOMException("Aborted", "AbortError"));
+    }
 
     let slot = active;
     if (!slot) {
@@ -405,20 +407,26 @@ function createDisposableRangeFetcher(abortCtrl, contentLength) {
 
     return new Promise((resolve, reject) => {
       const id = ++nextReqId;
+      const cleanupListeners = () => {
+        abortCtrl.signal.removeEventListener("abort", onAbort);
+        if (reqSignal) reqSignal.removeEventListener("abort", onAbort);
+      };
       const onAbort = () => {
+        cleanupListeners();
         if (slot.pending.delete(id)) {
           try { slot.worker.postMessage({ cmd: "abort", id }); } catch {}
           reject(new DOMException("Aborted", "AbortError"));
         }
       };
       abortCtrl.signal.addEventListener("abort", onAbort, { once: true });
+      if (reqSignal) reqSignal.addEventListener("abort", onAbort, { once: true });
       slot.pending.set(id, {
         resolve: (val) => {
-          abortCtrl.signal.removeEventListener("abort", onAbort);
+          cleanupListeners();
           resolve(val);
         },
         reject: (err) => {
-          abortCtrl.signal.removeEventListener("abort", onAbort);
+          cleanupListeners();
           reject(err);
         }
       });
@@ -473,6 +481,7 @@ async function createByteSource(opts, abortCtrl) {
   const inFlightBlocks = new Map();
   let initDone = false;
   let prefetchPaused = false;
+  let readAbortCtrl = new AbortController();
   let initReadCount = 0;
   let initBytesRead = 0;
   let lastReadInfo = "none";
@@ -781,15 +790,16 @@ async function createByteSource(opts, abortCtrl) {
 
     // Bounded range fetch via disposable Fetch Worker (recycles every 150 MB), with
     // transparent main-thread fetch fallback if Workers are unavailable.
-    const fetchRangeOnce = async (targetUrl, start, end, expectedSize) => {
-      if (abortCtrl.signal.aborted) throw new DOMException("Aborted", "AbortError");
-      const workerPromise = disposableFetcher.fetchRange(targetUrl, start, end, expectedSize);
+    const fetchRangeOnce = async (targetUrl, start, end, expectedSize, reqSignal = null) => {
+      if (abortCtrl.signal.aborted || reqSignal?.aborted) throw new DOMException("Aborted", "AbortError");
+      const workerPromise = disposableFetcher.fetchRange(targetUrl, start, end, expectedSize, reqSignal);
       if (workerPromise) return workerPromise;
 
       const reqCtrl = new AbortController();
       let timedOut = false;
       const onParentAbort = () => reqCtrl.abort();
       abortCtrl.signal.addEventListener("abort", onParentAbort, { once: true });
+      if (reqSignal) reqSignal.addEventListener("abort", onParentAbort, { once: true });
       const timer = setTimeout(() => {
         timedOut = true;
         reqCtrl.abort();
@@ -820,7 +830,7 @@ async function createByteSource(opts, abortCtrl) {
         const buf = await res.arrayBuffer();
         return { status: res.status, buf };
       } catch (err) {
-        if (timedOut && !abortCtrl.signal.aborted) {
+        if (timedOut && !abortCtrl.signal.aborted && !reqSignal?.aborted) {
           const tErr = new Error("RANGE_TIMEOUT");
           tErr.code = "RANGE_TIMEOUT";
           throw tErr;
@@ -829,6 +839,7 @@ async function createByteSource(opts, abortCtrl) {
       } finally {
         clearTimeout(timer);
         abortCtrl.signal.removeEventListener("abort", onParentAbort);
+        if (reqSignal) reqSignal.removeEventListener("abort", onParentAbort);
       }
     };
 
@@ -845,28 +856,33 @@ async function createByteSource(opts, abortCtrl) {
       return 0;
     };
 
-    const sleepAbortable = (ms) => new Promise((resolve, reject) => {
-      if (abortCtrl.signal.aborted) return reject(new DOMException("Aborted", "AbortError"));
-      const onAb = () => { clearTimeout(t); reject(new DOMException("Aborted", "AbortError")); };
-      const t = setTimeout(() => { abortCtrl.signal.removeEventListener("abort", onAb); resolve(); }, ms);
+    const sleepAbortable = (ms, reqSignal = null) => new Promise((resolve, reject) => {
+      if (abortCtrl.signal.aborted || reqSignal?.aborted) return reject(new DOMException("Aborted", "AbortError"));
+      const cleanup = () => {
+        abortCtrl.signal.removeEventListener("abort", onAb);
+        if (reqSignal) reqSignal.removeEventListener("abort", onAb);
+      };
+      const onAb = () => { clearTimeout(t); cleanup(); reject(new DOMException("Aborted", "AbortError")); };
+      const t = setTimeout(() => { cleanup(); resolve(); }, ms);
       abortCtrl.signal.addEventListener("abort", onAb, { once: true });
+      if (reqSignal) reqSignal.addEventListener("abort", onAb, { once: true });
     });
 
-    const fetchRangeBuffer = async (start, end, expectedSize) => {
+    const fetchRangeBuffer = async (start, end, expectedSize, reqSignal = null) => {
       let lastErr = null;
       let rateLimitHits = 0;
       const maxAttempts = Math.max(RANGE_MAX_RETRIES, RATE_LIMIT_MAX_RETRIES);
       for (let attempt = 0; attempt <= maxAttempts; attempt++) {
-        if (abortCtrl.signal.aborted) throw new DOMException("Aborted", "AbortError");
+        if (abortCtrl.signal.aborted || reqSignal?.aborted) throw new DOMException("Aborted", "AbortError");
         if (rateLimitUntil > Date.now()) {
-          await sleepAbortable(rateLimitUntil - Date.now());
+          await sleepAbortable(rateLimitUntil - Date.now(), reqSignal);
         }
         try {
-          const res = await fetchRangeOnce(buildUrl(mediaUrl), start, end, expectedSize);
+          const res = await fetchRangeOnce(buildUrl(mediaUrl), start, end, expectedSize, reqSignal);
           if (res?.buf?.byteLength) totalBytesRead += res.buf.byteLength;
           return res;
         } catch (err) {
-          if (abortCtrl.signal.aborted || err?.name === "AbortError") throw err;
+          if (abortCtrl.signal.aborted || reqSignal?.aborted || err?.name === "AbortError") throw err;
           if (err?.code === "RANGE_NOT_SUPPORTED") throw err;
 
           if (!useProxy && proxyUrl && err?.code !== "RANGE_TIMEOUT" && !err?.httpStatus) {
@@ -874,12 +890,12 @@ async function createByteSource(opts, abortCtrl) {
             console.log("[MKV] Direct range read failed (CORS); switching to proxy...");
             useProxy = true;
             try {
-              const proxyRes = await fetchRangeOnce(buildUrl(mediaUrl), start, end, expectedSize);
+              const proxyRes = await fetchRangeOnce(buildUrl(mediaUrl), start, end, expectedSize, reqSignal);
               if (proxyRes?.buf?.byteLength) totalBytesRead += proxyRes.buf.byteLength;
               return proxyRes;
             } catch (proxyErr) {
               err = proxyErr;
-              if (abortCtrl.signal.aborted || err?.name === "AbortError") throw err;
+              if (abortCtrl.signal.aborted || reqSignal?.aborted || err?.name === "AbortError") throw err;
               if (err?.code === "RANGE_NOT_SUPPORTED") throw err;
             }
           }
@@ -897,7 +913,7 @@ async function createByteSource(opts, abortCtrl) {
               const delayMs = Math.max(hdrMs, expMs);
               rateLimitUntil = Math.max(rateLimitUntil, Date.now() + delayMs);
               console.warn(`[MKV] Rate limited (HTTP 429) on bytes=${start}-${end}; backing off ${delayMs}ms (retry ${rateLimitHits}/${RATE_LIMIT_MAX_RETRIES})`);
-              await sleepAbortable(delayMs);
+              await sleepAbortable(delayMs, reqSignal);
               continue;
             }
             break;
@@ -906,7 +922,7 @@ async function createByteSource(opts, abortCtrl) {
           if (attempt < RANGE_MAX_RETRIES) {
             const delayMs = 400 * (attempt + 1);
             console.warn(`[MKV] Range bytes=${start}-${end} failed (${err?.code || err?.message}); retry ${attempt + 1}/${RANGE_MAX_RETRIES} in ${delayMs}ms`);
-            await sleepAbortable(delayMs);
+            await sleepAbortable(delayMs, reqSignal);
             continue;
           }
           break;
@@ -915,7 +931,7 @@ async function createByteSource(opts, abortCtrl) {
       throw lastErr || new Error("RANGE_FETCH_FAILED");
     };
 
-    const startBlockFetch = (blockIdx) => {
+    const startBlockFetch = (blockIdx, reqSignal = readAbortCtrl.signal) => {
       if (blockCache.has(blockIdx)) {
         const hit = blockCache.get(blockIdx);
         blockCache.delete(blockIdx);
@@ -928,10 +944,10 @@ async function createByteSource(opts, abortCtrl) {
       const start = blockIdx * PLAYBACK_BLOCK_SIZE;
       if (start >= contentLength) return Promise.resolve(new Uint8Array(0));
       const end = Math.min(contentLength - 1, start + PLAYBACK_BLOCK_SIZE - 1);
-      const p = fetchRangeBuffer(start, end, end - start + 1)
+      const p = fetchRangeBuffer(start, end, end - start + 1, reqSignal)
         .then(({ buf }) => {
           const view = new Uint8Array(buf);
-          if (!abortCtrl.signal.aborted) {
+          if (!abortCtrl.signal.aborted && !reqSignal?.aborted) {
             blockCache.set(blockIdx, view);
             while (blockCache.size > MAX_CACHED_BLOCKS) {
               const oldestKey = blockCache.keys().next().value;
@@ -956,9 +972,9 @@ async function createByteSource(opts, abortCtrl) {
       startBlockFetch(blockIdx).catch(() => {});
     };
 
-    const fetchBlock = async (blockIdx) => {
-      const p = startBlockFetch(blockIdx);
-      prefetchBlock(blockIdx + 1);
+    const fetchBlock = async (blockIdx, reqSignal = readAbortCtrl.signal) => {
+      const p = startBlockFetch(blockIdx, reqSignal);
+      if (reqSignal === readAbortCtrl.signal) prefetchBlock(blockIdx + 1);
       return p;
     };
 
@@ -1016,8 +1032,9 @@ async function createByteSource(opts, abortCtrl) {
       return p;
     };
 
-    rawReadFn = async (offset, size) => {
-      if (abortCtrl.signal.aborted) throw new DOMException("Aborted", "AbortError");
+    rawReadFn = async (offset, size, readOpts = null) => {
+      const reqSignal = readOpts?.uncancelable ? null : readAbortCtrl.signal;
+      if (abortCtrl.signal.aborted || reqSignal?.aborted) throw new DOMException("Aborted", "AbortError");
       if (offset >= contentLength || size <= 0) return new ArrayBuffer(0);
       const end = Math.min(contentLength, offset + size);
       const actualSize = end - offset;
@@ -1052,7 +1069,7 @@ async function createByteSource(opts, abortCtrl) {
         if (!initDone && (rIdx <= 12 || rIdx % 10 === 0)) {
           console.log(`[MKV init read #${rIdx}] req bytes=${offset}-${end - 1} (${Math.round(actualSize / 1024)} KB)`);
         }
-        const { status, buf } = await fetchRangeBuffer(offset, end - 1, actualSize);
+        const { status, buf } = await fetchRangeBuffer(offset, end - 1, actualSize, reqSignal);
         if (!abortCtrl.signal.aborted && buf.byteLength === actualSize) {
           captureHashSlices(offset, new Uint8Array(buf));
         }
@@ -1071,7 +1088,7 @@ async function createByteSource(opts, abortCtrl) {
       const lastBlock = Math.floor((end - 1) / PLAYBACK_BLOCK_SIZE);
 
       if (firstBlock === lastBlock) {
-        const block = await fetchBlock(firstBlock);
+        const block = await fetchBlock(firstBlock, reqSignal);
         const relStart = offset - firstBlock * PLAYBACK_BLOCK_SIZE;
         return block.slice(relStart, relStart + actualSize).buffer;
       }
@@ -1079,7 +1096,7 @@ async function createByteSource(opts, abortCtrl) {
       const out = new Uint8Array(actualSize);
       let written = 0;
       for (let b = firstBlock; b <= lastBlock; b++) {
-        const block = await fetchBlock(b);
+        const block = await fetchBlock(b, reqSignal);
         const blockStart = b * PLAYBACK_BLOCK_SIZE;
         const sliceStart = Math.max(0, offset - blockStart);
         const sliceEnd = Math.min(block.byteLength, end - blockStart);
@@ -1096,10 +1113,10 @@ async function createByteSource(opts, abortCtrl) {
   let head256KCache = null;
   let head256KPromise = null;
 
-  const read = async (offset, size) => {
+  const read = async (offset, size, readOpts = null) => {
     inFlightReads++;
     try {
-      const buf = await rawReadFn(offset, size);
+      const buf = await rawReadFn(offset, size, readOpts);
       if (!tracksNetBytesDirectly && buf?.byteLength) totalBytesRead += buf.byteLength;
       return buf;
     } finally {
@@ -1145,14 +1162,14 @@ async function createByteSource(opts, abortCtrl) {
           head = head256KCache.subarray(0, OPENSUB_HASH_CHUNK);
         }
         if (!head) {
-          const hBuf = await read(0, OPENSUB_HASH_CHUNK);
+          const hBuf = await read(0, OPENSUB_HASH_CHUNK, { uncancelable: true });
           if (abortCtrl.signal.aborted || !hBuf || hBuf.byteLength < OPENSUB_HASH_CHUNK) return "";
           head = new Uint8Array(hBuf, 0, OPENSUB_HASH_CHUNK);
         }
         let tail = hashTail64K;
         if (!tail) {
           const tailStart = contentLength - OPENSUB_HASH_CHUNK;
-          const tBuf = await read(tailStart, OPENSUB_HASH_CHUNK);
+          const tBuf = await read(tailStart, OPENSUB_HASH_CHUNK, { uncancelable: true });
           // EOF guard: only hash if the full final 64 KB was returned
           if (abortCtrl.signal.aborted || !tBuf || tBuf.byteLength !== OPENSUB_HASH_CHUNK) return "";
           tail = new Uint8Array(tBuf);
@@ -1187,6 +1204,12 @@ async function createByteSource(opts, abortCtrl) {
     },
     setPrefetchPaused(v) {
       prefetchPaused = Boolean(v);
+    },
+    cancelInFlightReads() {
+      const prev = readAbortCtrl;
+      readAbortCtrl = new AbortController();
+      inFlightBlocks.clear();
+      try { prev.abort(); } catch {}
     },
     resetForFallback() {
       // Preserve initCache so libav-wasm reuses the already-fetched 2 MB header & trailing Cues blocks
@@ -2055,8 +2078,11 @@ async function createMediabunnyMkvPlayer(videoEl, opts, byteSource, abortCtrl) {
       coldSeekTarget = nextT;
       videoEl.currentTime = nextT;
       // If the seek landed near the tail of the first GOP (< 3.5s ahead, e.g. Skip Intro),
-      // immediately append one more fragment so Safari's decoder never freezes on resume.
-      if (!firstFrag.finished && (bEnd - nextT) < 3.5) {
+      // immediately append one more fragment so Safari's decoder never freezes on resume —
+      // EXCEPT on ultra-heavy 4K remuxes (>= 14 MB fragments), where blocking on a second ~30 MB
+      // fragment doubles seek latency; let pump() stream it in the background while playback resumes.
+      const isUltraHeavySeek = (firstFrag.data?.byteLength || 0) >= ULTRA_HEAVY_CHUNK_KB * 1024 || lastChunkKB >= ULTRA_HEAVY_CHUNK_KB;
+      if (!firstFrag.finished && !isUltraHeavySeek && (bEnd - nextT) < 3.5) {
         const secondFrag = await readNextFragment(false, expectedSeekGen);
         if (!isStale() && secondFrag?.data?.byteLength && isMsOpen()) {
           await appendBuf(secondFrag.data);
@@ -2140,6 +2166,7 @@ async function createMediabunnyMkvPlayer(videoEl, opts, byteSource, abortCtrl) {
     const myGen = ++seekGen;
     seeking = true;
     byteSource.setPrefetchPaused(true);
+    byteSource.cancelInFlightReads?.();
     if (seekDebounceTimer) { clearTimeout(seekDebounceTimer); seekDebounceTimer = null; }
     seekDebounceTimer = setTimeout(() => {
       seekDebounceTimer = null;
@@ -2181,6 +2208,7 @@ async function createMediabunnyMkvPlayer(videoEl, opts, byteSource, abortCtrl) {
     const myGen = ++seekGen;
     seeking = true;
     byteSource.setPrefetchPaused(true);
+    byteSource.cancelInFlightReads?.();
     try {
       await Promise.allSettled([pumpPromise, seekPromise]);
       if (stopped || myGen !== seekGen || !isMsUsable()) return;
@@ -2593,6 +2621,7 @@ async function createMediabunnyMkvPlayer(videoEl, opts, byteSource, abortCtrl) {
       const myGen = ++seekGen;
       seeking = true;
       byteSource.setPrefetchPaused(true);
+      byteSource.cancelInFlightReads?.();
       try {
         await Promise.allSettled([pumpPromise, seekPromise]);
         if (stopped || myGen !== seekGen) return false;
