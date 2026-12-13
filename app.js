@@ -7,7 +7,7 @@ if (typeof Promise.withResolvers !== "function") {
   };
 }
 
-const APP_VERSION = "v0.4.26";
+const APP_VERSION = "v0.4.27";
 
 // --- Persistent Crash Log Ring Buffer (survives iOS Jetsam reloads) ---
 const CRASH_LOG_KEY = "vanta_crash_log";
@@ -457,6 +457,9 @@ let liveStreamAddons = [];
 let trailerAddons = [];
 let subtitleAddons = [];
 let metaAddons = [];
+let stremioHomeCatalogDefs = [];
+let stremioLiveCatalogDefs = [];
+let stremioDiscoverCatalogDefs = [];
 let homeCatalogDefs = [];
 let liveCatalogDefs = [];
 let discoverCatalogDefs = [];
@@ -1508,7 +1511,7 @@ async function init() {
   const rawIcon = localStorage.getItem("alder_icon") || "vanta";
   const savedIcon = ["vanta", "classic", "neon"].includes(rawIcon) ? rawIcon : "vanta";
   document.getElementById("iconPref").value = savedIcon;
-  document.getElementById("customAddonModePref").value = localStorage.getItem("vanta_custom_addon_mode") || "merge";
+  document.getElementById("customAddonModePref").value = getCustomAddonMode();
   renderCustomAddonsList();
   document.getElementById("debridSafePref").checked = (localStorage.getItem("vanta_debrid_safe") || "on") === "on";
   document.getElementById("proxyIn").value = localStorage.getItem("alder_proxy") || DEFAULT_PROXY;
@@ -1861,6 +1864,8 @@ function syncViewingPrefsToDOM() {
   setVal("subColorPref", localStorage.getItem("alder_sub_color") || "white");
   setVal("subBgPref", localStorage.getItem("alder_sub_bg") || "pill");
   setVal("subPosPref", localStorage.getItem("alder_sub_pos") || "bottom");
+  setVal("customAddonModePref", getCustomAddonMode());
+  renderCustomAddonsList();
   applyForceLandscapePref();
   applySubtitleAppearance();
   updateSettingsSummaries();
@@ -2000,10 +2005,6 @@ function decodeVantaCloudConfig(raw) {
 }
 
 function buildVantaCloudConfigPayload(ts = Date.now()) {
-  const customAddons = loadCustomAddonStore().slice(0, 20).map(a => ({
-    name: String(a.name || "").slice(0, 48),
-    manifestUrl: a.manifestUrl || `${a.baseUrl}/manifest.json`
-  }));
   return {
     v: 1,
     updatedAt: ts,
@@ -2011,8 +2012,6 @@ function buildVantaCloudConfigPayload(ts = Date.now()) {
     debridSafe: localStorage.getItem("vanta_debrid_safe") || "on",
     tmdb: (localStorage.getItem("vanta_tmdb_key") || "").trim(),
     startupPicker: localStorage.getItem(STARTUP_PICKER_PREF_KEY) || "on",
-    customAddonMode: localStorage.getItem("vanta_custom_addon_mode") || "merge",
-    customAddons,
     playbackDefaults: {
       res: localStorage.getItem("alder_res") || "1080p",
       size: localStorage.getItem("vanta_stream_size") || "balanced",
@@ -2032,10 +2031,9 @@ function hasMeaningfulLocalCloudConfig() {
   const tmdb = (localStorage.getItem("vanta_tmdb_key") || "").trim();
   const colors = Object.keys(getProfileColorsMap()).length > 0;
   const friends = Object.values(getSyncableFriendsByProfile()).some(arr => Array.isArray(arr) && arr.length > 0);
-  const addons = loadCustomAddonStore().length > 0;
   const safeOff = (localStorage.getItem("vanta_debrid_safe") || "on") === "off";
   const pickerOff = (localStorage.getItem(STARTUP_PICKER_PREF_KEY) || "on") === "off";
-  return Boolean(proxy || tmdb || colors || friends || addons || safeOff || pickerOff);
+  return Boolean(proxy || tmdb || colors || friends || safeOff || pickerOff);
 }
 
 function applyVantaCloudConfig(cfg) {
@@ -2046,7 +2044,6 @@ function applyVantaCloudConfig(cfg) {
   const localProxyEmpty = !(localStorage.getItem("alder_proxy") || "").trim();
   const cloudHasProxy = Boolean(cfg.proxy && /^https?:\/\//i.test(String(cfg.proxy).trim()));
   let changed = false;
-  let addonsChanged = false;
 
   if (cloudTs > localTs || (localProxyEmpty && cloudHasProxy)) {
     if (typeof cfg.proxy === "string" && (!cfg.proxy || /^https?:\/\//i.test(cfg.proxy.trim()))) {
@@ -2081,38 +2078,7 @@ function applyVantaCloudConfig(cfg) {
         changed = true;
       }
     }
-    if (cfg.customAddonMode === "merge" || cfg.customAddonMode === "override") {
-      if (cfg.customAddonMode !== (localStorage.getItem("vanta_custom_addon_mode") || "merge")) {
-        localStorage.setItem("vanta_custom_addon_mode", cfg.customAddonMode);
-        const el = document.getElementById("customAddonModePref");
-        if (el) el.value = cfg.customAddonMode;
-        changed = true;
-      }
-    }
-    if (Array.isArray(cfg.customAddons) && cfg.customAddons.length) {
-      const existing = loadCustomAddonStore();
-      const seen = new Set(existing.map(a => a.baseUrl));
-      cfg.customAddons.forEach((item, idx) => {
-        const rawUrl = typeof item === "string" ? item : item?.manifestUrl;
-        const norm = normalizeAddonUrl(rawUrl);
-        if (!norm || seen.has(norm.baseUrl)) return;
-        seen.add(norm.baseUrl);
-        existing.push({
-          name: (typeof item === "object" && item?.name) ? String(item.name).trim() : fallbackAddonName(norm.baseUrl, existing.length + idx),
-          baseUrl: norm.baseUrl,
-          manifestUrl: norm.manifestUrl,
-          types: ["movie", "series"],
-          idPrefixes: ["tt"]
-        });
-        addonsChanged = true;
-      });
-      if (addonsChanged) {
-        saveCustomAddonStore(existing);
-        renderCustomAddonsList();
-        liveLoaded = false;
-        changed = true;
-      }
-    }
+
     if (isFreshDevice && cfg.playbackDefaults && typeof cfg.playbackDefaults === "object") {
       const pb = cfg.playbackDefaults;
       if (pb.res && ["1080p", "2160p", "720p"].includes(pb.res)) localStorage.setItem("alder_res", pb.res);
@@ -2145,15 +2111,6 @@ function applyVantaCloudConfig(cfg) {
   } else if (Array.isArray(cfg.friends) && cfg.friends.length) {
     const fallbackScope = getMasterFriendScopeKey();
     if (mergeWatchPartyFriendsForScope(fallbackScope, cfg.friends)) changed = true;
-  }
-
-  if (addonsChanged) {
-    ensureCustomAddonManifestsSynced().then(() => {
-      renderCustomAddonsList();
-      mergeCustomAddonCatalogDefs(homeCatalogDefs, liveCatalogDefs, discoverCatalogDefs);
-      refreshDiscoverControls(true);
-      updateSettingsSummaries();
-    }).catch(() => {});
   }
 
   if (changed) {
@@ -2262,6 +2219,9 @@ function resetStateForProfileSwitch() {
   trailerAddons = [];
   subtitleAddons = [];
   metaAddons = [];
+  stremioHomeCatalogDefs = [];
+  stremioLiveCatalogDefs = [];
+  stremioDiscoverCatalogDefs = [];
   homeCatalogDefs = [];
   liveCatalogDefs = [];
   discoverCatalogDefs = [];
@@ -2764,7 +2724,17 @@ function savePrefs() {
   saveCurrentProfilePrefs();
 
   if (canActiveProfileManageAddons()) {
-    localStorage.setItem("vanta_custom_addon_mode", document.getElementById("customAddonModePref").value);
+    const prevMode = getCustomAddonMode();
+    const nextMode = document.getElementById("customAddonModePref").value;
+    setCustomAddonMode(nextMode);
+    if (nextMode !== prevMode) {
+      rebuildCatalogDefsWithCustom();
+      refreshDiscoverControls(true);
+      liveLoaded = false;
+      localStorage.removeItem(HOME_CACHE_KEY);
+      loadHomeCatalogRows();
+      if (activeTab === "discover") loadDiscover(false);
+    }
   }
 
   if (isMasterProfileActive()) {
@@ -3241,15 +3211,15 @@ async function syncAccount() {
       subtitleAddons.push({ name: "OpenSubtitles v3", baseUrl: FALLBACK_SUB_ADDON });
     }
 
-    homeCatalogDefs = [];
-    liveCatalogDefs = [];
-    discoverCatalogDefs = [];
+    stremioHomeCatalogDefs = [];
+    stremioLiveCatalogDefs = [];
+    stremioDiscoverCatalogDefs = [];
 
     allAddons.forEach(a => {
       const baseUrl = a.transportUrl.replace(/\/manifest\.json$/, "").replace(/\/$/, "");
-      collectAddonCatalogDefs(a.manifest?.name || "Add-on", baseUrl, a.manifest?.catalogs || [], homeCatalogDefs, liveCatalogDefs, discoverCatalogDefs);
+      collectAddonCatalogDefs(a.manifest?.name || "Add-on", baseUrl, a.manifest?.catalogs || [], stremioHomeCatalogDefs, stremioLiveCatalogDefs, stremioDiscoverCatalogDefs);
     });
-    mergeCustomAddonCatalogDefs(homeCatalogDefs, liveCatalogDefs, discoverCatalogDefs);
+    rebuildCatalogDefsWithCustom();
 
     libraryMap = {};
     const valid = (libItems || []).filter(i => i._id && i.name && i._id !== VANTA_CLOUD_CONFIG_ID);
@@ -3410,44 +3380,80 @@ function collectAddonCatalogDefs(addonName, baseUrl, catalogs, homeOut, liveOut,
   });
 }
 
-function mergeCustomAddonCatalogDefs(homeOut, liveOut, discoverOut = null) {
+function collectCustomAddonCatalogBuckets() {
+  const cHome = [];
+  const cLive = [];
+  const cDisc = [];
+  const seenHome = new Set();
+  const seenLive = new Set();
+  const seenDisc = new Set();
   const customList = loadCustomAddonStore();
-  if (!customList.length) return;
-  const existingHome = new Set(homeOut.map(d => `${d.baseUrl}|${d.type}|${d.id}|${d.genre || ""}`));
-  const existingLive = new Set(liveOut.map(d => `${d.baseUrl}|${d.type}|${d.id}|${d.genre || ""}`));
-  const existingDisc = discoverOut ? new Set(discoverOut.map(d => d.key)) : null;
   customList.forEach(a => {
     if (!Array.isArray(a.catalogs) || !a.catalogs.length) return;
     const hTmp = [];
     const lTmp = [];
-    const dTmp = discoverOut ? [] : null;
+    const dTmp = [];
     collectAddonCatalogDefs(a.name || "Custom Add-on", a.baseUrl, a.catalogs, hTmp, lTmp, dTmp);
     hTmp.forEach(d => {
       const k = `${d.baseUrl}|${d.type}|${d.id}|${d.genre || ""}`;
-      if (!existingHome.has(k)) { existingHome.add(k); homeOut.push(d); }
+      if (!seenHome.has(k)) { seenHome.add(k); cHome.push(d); }
     });
     lTmp.forEach(d => {
       const k = `${d.baseUrl}|${d.type}|${d.id}|${d.genre || ""}`;
-      if (!existingLive.has(k)) { existingLive.add(k); liveOut.push(d); }
+      if (!seenLive.has(k)) { seenLive.add(k); cLive.push(d); }
     });
-    if (dTmp && existingDisc) {
-      dTmp.forEach(d => {
-        if (!existingDisc.has(d.key)) { existingDisc.add(d.key); discoverOut.push(d); }
-      });
-    }
+    dTmp.forEach(d => {
+      if (!seenDisc.has(d.key)) { seenDisc.add(d.key); cDisc.push(d); }
+    });
   });
+  return { cHome, cLive, cDisc };
+}
+
+function mergeCustomAddonCatalogDefs(homeOut, liveOut, discoverOut = null) {
+  const { cHome, cLive, cDisc } = collectCustomAddonCatalogBuckets();
+  const isOverride = getCustomAddonMode() === "override";
+
+  const applyBucket = (target, customItems, keyFn) => {
+    if (!target || !customItems.length) return;
+    if (isOverride) {
+      target.length = 0;
+      customItems.forEach(d => target.push(d));
+      return;
+    }
+    const base = target.slice();
+    const seen = new Set(customItems.map(keyFn));
+    target.length = 0;
+    customItems.forEach(d => target.push(d));
+    base.forEach(d => {
+      const k = keyFn(d);
+      if (!seen.has(k)) { seen.add(k); target.push(d); }
+    });
+  };
+
+  const catKey = d => `${d.baseUrl}|${d.type}|${d.id}|${d.genre || ""}`;
+  applyBucket(homeOut, cHome, catKey);
+  applyBucket(liveOut, cLive, catKey);
+  if (discoverOut) applyBucket(discoverOut, cDisc, d => d.key);
+}
+
+function rebuildCatalogDefsWithCustom() {
+  homeCatalogDefs = stremioHomeCatalogDefs.slice();
+  liveCatalogDefs = stremioLiveCatalogDefs.slice();
+  discoverCatalogDefs = stremioDiscoverCatalogDefs.slice();
+  mergeCustomAddonCatalogDefs(homeCatalogDefs, liveCatalogDefs, discoverCatalogDefs);
 }
 
 // --- Home Dynamic Catalog Rows (Lazy-Loaded in Batches via IntersectionObserver) ---
 function loadFallbackHomeCatalogs() {
-  homeCatalogDefs = [
+  stremioHomeCatalogDefs = [
     { baseUrl: CINEMETA, type: "movie", id: "top", title: "Trending Movies" },
     { baseUrl: CINEMETA, type: "series", id: "top", title: "Trending Series" },
     { baseUrl: CINEMETA, type: "movie", id: "top", genre: "Action", title: "Action Movies" },
     { baseUrl: CINEMETA, type: "series", id: "top", genre: "Comedy", title: "Comedy Series" }
   ];
-  discoverCatalogDefs = getDefaultDiscoverCatalogDefs();
-  mergeCustomAddonCatalogDefs(homeCatalogDefs, liveCatalogDefs, discoverCatalogDefs);
+  stremioLiveCatalogDefs = [];
+  stremioDiscoverCatalogDefs = getDefaultDiscoverCatalogDefs();
+  rebuildCatalogDefsWithCustom();
   refreshDiscoverControls(true);
   loadHomeCatalogRows();
 }
@@ -6010,16 +6016,59 @@ function fallbackAddonName(baseUrl, idx = 0) {
   }
 }
 
+function getCustomAddonScopeKey() {
+  return (authKey && activeProfile?.id) ? String(activeProfile.id) : "local";
+}
+
+function getCustomAddonStorageKey() {
+  return `vanta_custom_addons_${getCustomAddonScopeKey()}`;
+}
+
+function getCustomAddonModeStorageKey() {
+  return `vanta_custom_addon_mode_${getCustomAddonScopeKey()}`;
+}
+
+function getCustomAddonMode() {
+  const key = getCustomAddonModeStorageKey();
+  const scoped = localStorage.getItem(key);
+  if (scoped === "merge" || scoped === "override") return scoped;
+  if (!authKey || isMasterProfileActive()) {
+    const legacy = localStorage.getItem("vanta_custom_addon_mode");
+    if (legacy === "merge" || legacy === "override") {
+      try { localStorage.setItem(key, legacy); } catch (e) {}
+      return legacy;
+    }
+  }
+  return "merge";
+}
+
+function setCustomAddonMode(mode) {
+  const clean = mode === "override" ? "override" : "merge";
+  try { localStorage.setItem(getCustomAddonModeStorageKey(), clean); } catch (e) {}
+}
+
 function loadCustomAddonStore() {
-  const key = "vanta_custom_stream_addons_list";
-  const existing = localStorage.getItem(key);
+  const scopedKey = getCustomAddonStorageKey();
+  const existing = localStorage.getItem(scopedKey);
   if (existing !== null) {
     try {
       const parsed = JSON.parse(existing);
       if (Array.isArray(parsed)) return parsed.filter(a => a && a.baseUrl);
     } catch (e) {}
   }
-  // Seamless one-time migration from v0.25 textarea storage
+  // Only migrate legacy shared device add-ons once for Master (or signed-out local); secondary profiles start isolated
+  if (authKey && !isMasterProfileActive()) return [];
+  const legacyListRaw = localStorage.getItem("vanta_custom_stream_addons_list");
+  if (legacyListRaw !== null) {
+    try {
+      const parsed = JSON.parse(legacyListRaw);
+      if (Array.isArray(parsed)) {
+        const cleaned = parsed.filter(a => a && a.baseUrl);
+        saveCustomAddonStore(cleaned);
+        return cleaned;
+      }
+    } catch (e) {}
+  }
   const legacy = (localStorage.getItem("vanta_custom_stream_addons") || "").trim();
   if (!legacy) return [];
   const migrated = [];
@@ -6042,7 +6091,7 @@ function loadCustomAddonStore() {
 
 function saveCustomAddonStore(list) {
   try {
-    localStorage.setItem("vanta_custom_stream_addons_list", JSON.stringify(list || []));
+    localStorage.setItem(getCustomAddonStorageKey(), JSON.stringify(list || []));
   } catch (e) {}
 }
 
@@ -6138,15 +6187,17 @@ async function addCustomStreamAddon() {
   list.push({ name, baseUrl: norm.baseUrl, manifestUrl: norm.manifestUrl, types, idPrefixes, catalogs, hasStream });
   saveCustomAddonStore(list);
   liveLoaded = false;
-  mergeCustomAddonCatalogDefs(homeCatalogDefs, liveCatalogDefs, discoverCatalogDefs);
+  rebuildCatalogDefsWithCustom();
   refreshDiscoverControls(true);
+  localStorage.removeItem(HOME_CACHE_KEY);
+  loadHomeCatalogRows();
+  if (activeTab === "discover") loadDiscover(false);
   input.value = "";
   btn.disabled = false;
   btn.textContent = "Add";
   renderCustomAddonsList();
   updateSettingsSummaries();
-  if (isMasterProfileActive()) schedulePushVantaCloudConfig();
-  showToast(`Added ${name}`);
+  showToast(`Added ${name} (this device & profile only)`);
 }
 
 function removeCustomStreamAddon(baseUrl) {
@@ -6156,14 +6207,14 @@ function removeCustomStreamAddon(baseUrl) {
   }
   const list = loadCustomAddonStore().filter(a => a.baseUrl !== baseUrl);
   saveCustomAddonStore(list);
-  liveCatalogDefs = liveCatalogDefs.filter(d => d.baseUrl !== baseUrl);
-  homeCatalogDefs = homeCatalogDefs.filter(d => d.baseUrl !== baseUrl);
-  discoverCatalogDefs = discoverCatalogDefs.filter(d => d.baseUrl !== baseUrl);
+  rebuildCatalogDefsWithCustom();
   refreshDiscoverControls(true);
   liveLoaded = false;
+  localStorage.removeItem(HOME_CACHE_KEY);
+  loadHomeCatalogRows();
+  if (activeTab === "discover") loadDiscover(false);
   renderCustomAddonsList();
   updateSettingsSummaries();
-  if (isMasterProfileActive()) schedulePushVantaCloudConfig();
   showToast("Custom add-on removed.");
 }
 
@@ -6198,7 +6249,7 @@ function getEffectiveStreamAddons(isLive = false, preferredSource = null) {
     if (!merged.length) streamAddons.forEach(pushUnique);
     return merged;
   }
-  const mode = localStorage.getItem("vanta_custom_addon_mode") || "merge";
+  const mode = getCustomAddonMode();
   if (mode === "override" && custom.length) return custom;
   if (!custom.length) return streamAddons;
   const seen = new Set(custom.map(a => a.baseUrl));
@@ -14997,6 +15048,12 @@ function handleIncomingPartyFriendReq(data, peerId) {
   const senderName = String(data.name || partyPeerNames.get(senderPid)?.name || "Friend").trim().slice(0, 24);
   appendPartyLog("FRIENDS", `Incoming friend ${data.type} from ${senderName} (dev=${data.deviceId || "-"})`);
 
+  if (data.friendSelfId && data.friendSelfId === getFriendSelfId()) {
+    appendPartyLog("FRIENDS", `Blocked self-profile friend ${data.type} (same fSelf=${data.friendSelfId})`);
+    showToast("Can't add your own profile as a friend.", 3200);
+    return;
+  }
+
   if (data.type === "req") {
     const reqObj = {
       secret: data.secret,
@@ -15015,7 +15072,11 @@ function handleIncomingPartyFriendReq(data, peerId) {
       onAccept: () => acceptPendingFriendRequest(data.secret)
     });
   } else if (data.type === "accept") {
-    addOrUpdateFriendRecord({ deviceId: data.deviceId || "", friendId: data.friendSelfId || "", name: senderName, secret: data.secret });
+    const saved = addOrUpdateFriendRecord({ deviceId: data.deviceId || "", friendId: data.friendSelfId || "", name: senderName, secret: data.secret });
+    if (!saved) {
+      showToast("Can't add your own profile as a friend.", 3200);
+      return;
+    }
     showToast(`${senderName} accepted your friend request!`);
     refreshFriendUIIfOpen();
   }
@@ -15193,7 +15254,13 @@ function acceptPendingFriendRequest(secret) {
   const req = partyPendingFriendReqs.get(secret);
   if (!req) return;
   partyPendingFriendReqs.delete(secret);
-  addOrUpdateFriendRecord({ deviceId: req.deviceId || "", friendId: req.friendSelfId || "", name: req.senderName, secret: req.secret });
+  const saved = addOrUpdateFriendRecord({ deviceId: req.deviceId || "", friendId: req.friendSelfId || "", name: req.senderName, secret: req.secret });
+  if (!saved) {
+    appendPartyLog("FRIENDS", `Blocked accepting self-profile friend request from ${req.senderName}`);
+    showToast("Can't add your own profile as a friend.", 3200);
+    refreshWatchPartySheetIfOpen();
+    return;
+  }
   const myName = getPartyDisplayName() || activeProfile?.name || (partyIsHost ? "Host" : "Guest");
   const acceptPayload = {
     id: `facc_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
@@ -15422,7 +15489,7 @@ function openSetupLinkBuilder() {
   const curSubLang = getPreferredSubLang();
   const curAutoNext = localStorage.getItem("vanta_autonext_sec") ?? "5";
   const curAutoSubs = localStorage.getItem("vanta_auto_subs") || "off";
-  const curAddonMode = localStorage.getItem("vanta_custom_addon_mode") || "merge";
+  const curAddonMode = getCustomAddonMode();
   const savedAddons = loadCustomAddonStore();
 
   const intro = document.createElement("p");
@@ -16000,7 +16067,7 @@ async function applySetupConfig(cfg, fromLaunch = false) {
     if (el) el.value = String(cfg.autoNext);
   }
   if (cfg.addonMode === "merge" || cfg.addonMode === "override") {
-    localStorage.setItem("vanta_custom_addon_mode", cfg.addonMode);
+    setCustomAddonMode(cfg.addonMode);
     const el = document.getElementById("customAddonModePref");
     if (el) el.value = cfg.addonMode;
   }
@@ -16025,8 +16092,9 @@ async function applySetupConfig(cfg, fromLaunch = false) {
     liveLoaded = false;
     ensureCustomAddonManifestsSynced().then(() => {
       renderCustomAddonsList();
-      mergeCustomAddonCatalogDefs(homeCatalogDefs, liveCatalogDefs, discoverCatalogDefs);
+      rebuildCatalogDefsWithCustom();
       refreshDiscoverControls(true);
+      loadHomeCatalogRows();
       updateSettingsSummaries();
     }).catch(() => {});
   }
