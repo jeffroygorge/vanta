@@ -7,7 +7,7 @@ if (typeof Promise.withResolvers !== "function") {
   };
 }
 
-const APP_VERSION = "v0.4.31";
+const APP_VERSION = "v0.4.32";
 
 // --- Persistent Crash Log Ring Buffer (survives iOS Jetsam reloads) ---
 const CRASH_LOG_KEY = "vanta_crash_log";
@@ -474,9 +474,11 @@ let metaAddons = [];
 let stremioHomeCatalogDefs = [];
 let stremioLiveCatalogDefs = [];
 let stremioDiscoverCatalogDefs = [];
+let stremioSearchCatalogDefs = [];
 let homeCatalogDefs = [];
 let liveCatalogDefs = [];
 let discoverCatalogDefs = [];
+let searchCatalogDefs = [];
 let discoverControlsReady = false;
 let libraryMap = {};
 let libraryTypeFilter = "all";
@@ -659,6 +661,10 @@ let keepPausedOnSwitch = false;
 let activeStreamFilters = { res: "all", size: "all", lang: "all", sort: "best" };
 let searchResultsCache = { all: [], movie: [], series: [] };
 let searchFilterMode = "all";
+let searchCatalogFilter = "all";
+let searchLastQuery = "";
+let searchReqToken = 0;
+let searchFetchedByGroup = new Map();
 let activeMkvPlayer = null;
 let mkvEngineModule = null;
 let mkvLoadAbortController = null;
@@ -2326,9 +2332,11 @@ function resetStateForProfileSwitch() {
   stremioHomeCatalogDefs = [];
   stremioLiveCatalogDefs = [];
   stremioDiscoverCatalogDefs = [];
+  stremioSearchCatalogDefs = [];
   homeCatalogDefs = [];
   liveCatalogDefs = [];
   discoverCatalogDefs = [];
+  searchCatalogDefs = [];
   discoverControlsReady = false;
   discoverLoaded = false;
   liveLoaded = false;
@@ -2344,6 +2352,10 @@ function resetStateForProfileSwitch() {
   document.getElementById("overlayClearSearchBtn")?.classList.add("hidden");
   closeSearchOverlay(true);
   searchResultsCache = { all: [], movie: [], series: [] };
+  searchFetchedByGroup = new Map();
+  searchLastQuery = "";
+  searchCatalogFilter = "all";
+  refreshSearchControls(false);
   renderPosterRail("cwRail", "cwSection", [], true);
   renderHomeSkeleton(3);
   if (activeTab === "library") renderLibraryTab();
@@ -3327,10 +3339,11 @@ async function syncAccount() {
     stremioHomeCatalogDefs = [];
     stremioLiveCatalogDefs = [];
     stremioDiscoverCatalogDefs = [];
+    stremioSearchCatalogDefs = [];
 
     allAddons.forEach(a => {
       const baseUrl = a.transportUrl.replace(/\/manifest\.json$/, "").replace(/\/$/, "");
-      collectAddonCatalogDefs(a.manifest?.name || "Add-on", baseUrl, a.manifest?.catalogs || [], stremioHomeCatalogDefs, stremioLiveCatalogDefs, stremioDiscoverCatalogDefs);
+      collectAddonCatalogDefs(a.manifest?.name || "Add-on", baseUrl, a.manifest?.catalogs || [], stremioHomeCatalogDefs, stremioLiveCatalogDefs, stremioDiscoverCatalogDefs, stremioSearchCatalogDefs);
     });
     rebuildCatalogDefsWithCustom();
 
@@ -3395,7 +3408,7 @@ function isLiveAddonName(str) {
   return /sport|iptv|live\s*tv|usa\s*tv|uk\s*tv|daddylive|ppv|moveonjoy|pluto|samsung\s*tv|plex\s*live|m3u|tv\s*channels?/i.test(String(str || ""));
 }
 
-function collectAddonCatalogDefs(addonName, baseUrl, catalogs, homeOut, liveOut, discoverOut = null) {
+function collectAddonCatalogDefs(addonName, baseUrl, catalogs, homeOut, liveOut, discoverOut = null, searchOut = null) {
   if (!Array.isArray(catalogs) || !catalogs.length) return;
   const addonIsLive = isLiveAddonName(`${addonName} ${baseUrl}`);
 
@@ -3407,7 +3420,30 @@ function collectAddonCatalogDefs(addonName, baseUrl, catalogs, homeOut, liveOut,
     const reqExtras = extras.filter(ex => ex && ex.isRequired);
     const legacyReq = Array.isArray(c.extraRequired) ? c.extraRequired : [];
     const legacySup = Array.isArray(c.extraSupported) ? c.extraSupported : [];
-    const requiresSearch = reqExtras.some(ex => ex.name === "search") || legacyReq.includes("search");
+    const searchExtra = extras.find(ex => ex && ex.name === "search");
+    const supportsSearch = Boolean(searchExtra || legacySup.includes("search") || legacyReq.includes("search"));
+    const requiresSearch = Boolean(searchExtra?.isRequired || legacyReq.includes("search"));
+    const hasOtherReqForSearch = reqExtras.some(ex => ex.name !== "search") || legacyReq.some(n => n !== "search");
+
+    const cType = String(c.type);
+    const cName = String(c.name || "").trim();
+    const isLiveCatalog = isLiveTypeName(cType) ||
+      (cType !== "movie" && cType !== "series" && (addonIsLive || /live|sport|tv|channel/i.test(`${c.id} ${cName}`))) ||
+      (addonIsLive && /live|sport|channel|tv/i.test(`${c.id} ${cName}`));
+
+    const cleanAddon = String(addonName || "Add-on").replace(/\s*\(Vanta\)$/i, "").trim();
+
+    if (searchOut && supportsSearch && !isLiveCatalog && !hasOtherReqForSearch) {
+      searchOut.push({
+        key: `${baseUrl}|${cType}|${c.id}`,
+        addonName: cleanAddon,
+        baseUrl,
+        type: cType,
+        id: c.id,
+        name: cName || c.id
+      });
+    }
+
     if (requiresSearch) return;
 
     const genreExtra = extras.find(ex => ex && ex.name === "genre");
@@ -3425,14 +3461,6 @@ function collectAddonCatalogDefs(addonName, baseUrl, catalogs, homeOut, liveOut,
     const hasSkip = extras.some(ex => ex && ex.name === "skip") ||
       legacySup.includes("skip") ||
       (!extras.length && !legacySup.length);
-
-    const cType = String(c.type);
-    const cName = String(c.name || "").trim();
-    const isLiveCatalog = isLiveTypeName(cType) ||
-      (cType !== "movie" && cType !== "series" && (addonIsLive || /live|sport|tv|channel/i.test(`${c.id} ${cName}`))) ||
-      (addonIsLive && /live|sport|channel|tv/i.test(`${c.id} ${cName}`));
-
-    const cleanAddon = String(addonName || "Add-on").replace(/\s*\(Vanta\)$/i, "").trim();
 
     if (isLiveCatalog) {
       if (reqGenre) {
@@ -3495,16 +3523,19 @@ function collectCustomAddonCatalogBuckets() {
   const cHome = [];
   const cLive = [];
   const cDisc = [];
+  const cSearch = [];
   const seenHome = new Set();
   const seenLive = new Set();
   const seenDisc = new Set();
+  const seenSearch = new Set();
   const customList = loadCustomAddonStore();
   customList.forEach(a => {
     if (!Array.isArray(a.catalogs) || !a.catalogs.length) return;
     const hTmp = [];
     const lTmp = [];
     const dTmp = [];
-    collectAddonCatalogDefs(a.name || "Custom Add-on", a.baseUrl, a.catalogs, hTmp, lTmp, dTmp);
+    const sTmp = [];
+    collectAddonCatalogDefs(a.name || "Custom Add-on", a.baseUrl, a.catalogs, hTmp, lTmp, dTmp, sTmp);
     hTmp.forEach(d => {
       const k = `${d.baseUrl}|${d.type}|${d.id}|${d.genre || ""}`;
       if (!seenHome.has(k)) { seenHome.add(k); cHome.push(d); }
@@ -3516,12 +3547,15 @@ function collectCustomAddonCatalogBuckets() {
     dTmp.forEach(d => {
       if (!seenDisc.has(d.key)) { seenDisc.add(d.key); cDisc.push(d); }
     });
+    sTmp.forEach(d => {
+      if (!seenSearch.has(d.key)) { seenSearch.add(d.key); cSearch.push(d); }
+    });
   });
-  return { cHome, cLive, cDisc };
+  return { cHome, cLive, cDisc, cSearch };
 }
 
-function mergeCustomAddonCatalogDefs(homeOut, liveOut, discoverOut = null) {
-  const { cHome, cLive, cDisc } = collectCustomAddonCatalogBuckets();
+function mergeCustomAddonCatalogDefs(homeOut, liveOut, discoverOut = null, searchOut = null) {
+  const { cHome, cLive, cDisc, cSearch } = collectCustomAddonCatalogBuckets();
   const isOverride = getCustomAddonMode() === "override";
 
   const applyBucket = (target, customItems, keyFn) => {
@@ -3545,13 +3579,16 @@ function mergeCustomAddonCatalogDefs(homeOut, liveOut, discoverOut = null) {
   applyBucket(homeOut, cHome, catKey);
   applyBucket(liveOut, cLive, catKey);
   if (discoverOut) applyBucket(discoverOut, cDisc, d => d.key);
+  if (searchOut) applyBucket(searchOut, cSearch, d => d.key);
 }
 
 function rebuildCatalogDefsWithCustom() {
   homeCatalogDefs = stremioHomeCatalogDefs.slice();
   liveCatalogDefs = stremioLiveCatalogDefs.slice();
   discoverCatalogDefs = stremioDiscoverCatalogDefs.slice();
-  mergeCustomAddonCatalogDefs(homeCatalogDefs, liveCatalogDefs, discoverCatalogDefs);
+  searchCatalogDefs = stremioSearchCatalogDefs.slice();
+  mergeCustomAddonCatalogDefs(homeCatalogDefs, liveCatalogDefs, discoverCatalogDefs, searchCatalogDefs);
+  refreshSearchControls(true);
 }
 
 // --- Home Dynamic Catalog Rows (Lazy-Loaded in Batches via IntersectionObserver) ---
@@ -3564,6 +3601,7 @@ function loadFallbackHomeCatalogs() {
   ];
   stremioLiveCatalogDefs = [];
   stremioDiscoverCatalogDefs = getDefaultDiscoverCatalogDefs();
+  stremioSearchCatalogDefs = getDefaultSearchCatalogDefs();
   rebuildCatalogDefsWithCustom();
   refreshDiscoverControls(true);
   loadHomeCatalogRows();
@@ -4781,17 +4819,255 @@ function initSearchOverlay() {
       topInput.value = "";
       overlayClear.classList.add("hidden");
       document.getElementById("clearSearchBtn")?.classList.add("hidden");
+      searchReqToken++;
+      searchLastQuery = "";
+      searchFetchedByGroup = new Map();
       searchResultsCache = { all: [], movie: [], series: [] };
+      updateSearchStatusLine("");
       const grid = document.getElementById("searchGrid");
       if (grid) grid.innerHTML = `<div class="empty-msg" style="grid-column:1/-1;">Search movies and TV shows.</div>`;
       try { overlayIn.focus({ preventScroll: true }); } catch (err) { overlayIn.focus(); }
     });
     cancelBtn.addEventListener("click", () => closeSearchOverlay(true));
   }
+
+  mountSearchDropdownControls();
+}
+
+function getDefaultSearchCatalogDefs() {
+  return [
+    { key: `${CINEMETA}|movie|top`, addonName: "Cinemeta", baseUrl: CINEMETA, type: "movie", id: "top", name: "Popular" },
+    { key: `${CINEMETA}|series|top`, addonName: "Cinemeta", baseUrl: CINEMETA, type: "series", id: "top", name: "Popular" }
+  ];
+}
+
+function getEffectiveSearchCatalogDefs() {
+  return searchCatalogDefs.length ? searchCatalogDefs : getDefaultSearchCatalogDefs();
+}
+
+function getEffectiveSearchCatalogGroups() {
+  const defs = getEffectiveSearchCatalogDefs();
+  const groupMap = new Map();
+  const groupOrder = [];
+  const baseToGroupKeys = new Map();
+
+  defs.forEach(def => {
+    const isCinemeta = def.baseUrl === CINEMETA || /^cinemeta$/i.test(def.addonName || "");
+    const rawCat = String(def.name || def.id || "").trim();
+    const cleanedCat = rawCat
+      .replace(/\b(movies?|films?|tv\s+shows?|series|shows?)\b/gi, "")
+      .replace(/^[\s\-–·:()]+|[\s\-–·:()]+$/g, "")
+      .trim();
+    const normCat = cleanedCat.toLowerCase();
+    const gKey = isCinemeta ? "cinemeta" : `${def.baseUrl}|${normCat || "default"}`;
+
+    if (!groupMap.has(gKey)) {
+      const entry = {
+        key: gKey,
+        addonName: isCinemeta ? "Cinemeta" : (def.addonName || "Add-on"),
+        baseUrl: def.baseUrl,
+        catLabel: cleanedCat,
+        label: isCinemeta ? "Cinemeta" : (def.addonName || "Add-on"),
+        isCinemeta,
+        catalogs: [],
+        types: new Set()
+      };
+      groupMap.set(gKey, entry);
+      if (isCinemeta) groupOrder.unshift(gKey);
+      else groupOrder.push(gKey);
+
+      if (!baseToGroupKeys.has(def.baseUrl)) baseToGroupKeys.set(def.baseUrl, []);
+      baseToGroupKeys.get(def.baseUrl).push(gKey);
+    }
+
+    const grp = groupMap.get(gKey);
+    if (!grp.catalogs.some(c => c.type === def.type && c.id === def.id)) {
+      grp.catalogs.push(def);
+      grp.types.add(def.type);
+    }
+  });
+
+  // If one add-on exposes multiple distinct search catalogs (e.g., AIOMetadata), disambiguate labels
+  baseToGroupKeys.forEach(keys => {
+    if (keys.length <= 1) return;
+    keys.forEach(k => {
+      const grp = groupMap.get(k);
+      if (!grp || grp.isCinemeta) return;
+      const sub = grp.catLabel || grp.catalogs[0]?.name || grp.catalogs[0]?.id || "";
+      if (sub && sub.toLowerCase() !== grp.addonName.toLowerCase()) {
+        grp.label = sub.toLowerCase().includes(grp.addonName.toLowerCase())
+          ? sub
+          : `${grp.addonName} · ${sub}`;
+      }
+    });
+  });
+
+  return groupOrder.map(k => groupMap.get(k)).filter(Boolean);
+}
+
+function formatSearchTypeLabel(t) {
+  const clean = String(t || "").trim().toLowerCase();
+  if (clean === "all") return "All Types";
+  if (clean === "movie") return "Movies";
+  if (clean === "series") return "Shows";
+  return clean ? (clean.charAt(0).toUpperCase() + clean.slice(1)) : "Other";
+}
+
+function updateSearchStatusLine(text = "") {
+  const el = document.getElementById("searchStatusLine");
+  if (!el) return;
+  el.textContent = text;
+  el.classList.toggle("hidden", !text);
+}
+
+function mountSearchDropdownControls() {
+  const searchView = document.getElementById("searchView");
+  if (!searchView) return;
+
+  const oldAllBtn = document.getElementById("searchFilterAll");
+  let bar = document.getElementById("searchDropdownBar");
+  if (!bar) {
+    bar = document.createElement("div");
+    bar.id = "searchDropdownBar";
+    bar.className = "stream-filter-row";
+    bar.style.cssText = "padding:0 16px; margin:4px 0 12px; gap:8px; flex-wrap:nowrap;";
+
+    const typeSel = document.createElement("select");
+    typeSel.id = "searchTypeSelect";
+    typeSel.className = "stream-filter-select";
+    typeSel.setAttribute("aria-label", "Filter search by type");
+    typeSel.style.cssText = "flex:0 0 auto; min-width:108px;";
+    typeSel.onchange = () => {
+      searchFilterMode = typeSel.value || "all";
+      typeSel.classList.toggle("is-active", searchFilterMode !== "all");
+      renderSearchGrid();
+    };
+
+    const catSel = document.createElement("select");
+    catSel.id = "searchCatalogSelect";
+    catSel.className = "stream-filter-select";
+    catSel.setAttribute("aria-label", "Filter search by catalog");
+    catSel.style.cssText = "flex:1 1 auto; min-width:0; max-width:100%;";
+    catSel.onchange = () => {
+      searchCatalogFilter = catSel.value || "all";
+      catSel.classList.toggle("is-active", searchCatalogFilter !== "all");
+      refreshSearchTypeOptions(true);
+      const q = (document.getElementById("overlaySearchInput")?.value || document.getElementById("globalSearch")?.value || "").trim();
+      if (q && q === searchLastQuery) {
+        const groups = getEffectiveSearchCatalogGroups();
+        const needed = searchCatalogFilter === "all"
+          ? groups.slice(0, 12)
+          : groups.filter(g => g.key === searchCatalogFilter);
+        const missing = needed.some(g => !searchFetchedByGroup.has(g.key));
+        if (missing) {
+          runSearch(true);
+          return;
+        }
+        renderSearchGrid();
+      } else if (q) {
+        runSearch();
+      }
+    };
+
+    bar.appendChild(typeSel);
+    bar.appendChild(catSel);
+
+    const statusLine = document.createElement("div");
+    statusLine.id = "searchStatusLine";
+    statusLine.className = "hidden";
+    statusLine.style.cssText = "padding:0 16px; margin:-4px 0 10px; font-size:0.74rem; color:var(--muted);";
+
+    const legacyBar = oldAllBtn?.parentElement;
+    if (legacyBar) legacyBar.classList.add("hidden");
+    if (legacyBar && legacyBar.parentElement === searchView) {
+      searchView.insertBefore(bar, legacyBar.nextSibling);
+      searchView.insertBefore(statusLine, bar.nextSibling);
+    } else {
+      const grid = document.getElementById("searchGrid");
+      if (grid && grid.parentElement) {
+        grid.parentElement.insertBefore(bar, grid);
+        grid.parentElement.insertBefore(statusLine, grid);
+      } else {
+        searchView.appendChild(bar);
+        searchView.appendChild(statusLine);
+      }
+    }
+  }
+
+  refreshSearchControls(true);
+}
+
+function refreshSearchTypeOptions(preserveSelection = true) {
+  const typeSel = document.getElementById("searchTypeSelect");
+  if (!typeSel) return;
+  const prevType = preserveSelection ? (searchFilterMode || typeSel.value || "all") : "all";
+  const groups = getEffectiveSearchCatalogGroups();
+  const activeGroups = searchCatalogFilter === "all"
+    ? groups
+    : groups.filter(g => g.key === searchCatalogFilter);
+
+  const typeSet = new Set(["movie", "series"]);
+  activeGroups.forEach(g => g.types.forEach(t => { if (t) typeSet.add(t); }));
+  for (const [gKey, entry] of searchFetchedByGroup.entries()) {
+    if (searchCatalogFilter !== "all" && gKey !== searchCatalogFilter) continue;
+    (entry.items || []).forEach(it => { if (it?.type) typeSet.add(it.type); });
+  }
+
+  const ordered = ["all"];
+  if (typeSet.has("movie")) ordered.push("movie");
+  if (typeSet.has("series")) ordered.push("series");
+  Array.from(typeSet).forEach(t => {
+    if (t !== "movie" && t !== "series" && !ordered.includes(t)) ordered.push(t);
+  });
+
+  typeSel.innerHTML = "";
+  ordered.forEach(t => {
+    const opt = document.createElement("option");
+    opt.value = t;
+    opt.textContent = formatSearchTypeLabel(t);
+    typeSel.appendChild(opt);
+  });
+
+  searchFilterMode = ordered.includes(prevType) ? prevType : "all";
+  typeSel.value = searchFilterMode;
+  typeSel.classList.toggle("is-active", searchFilterMode !== "all");
+}
+
+function refreshSearchControls(preserveSelection = true) {
+  const catSel = document.getElementById("searchCatalogSelect");
+  if (!catSel) return;
+  const groups = getEffectiveSearchCatalogGroups();
+  const prevCat = preserveSelection ? (searchCatalogFilter || catSel.value || "all") : "all";
+
+  catSel.innerHTML = "";
+  if (groups.length > 1) {
+    const allOpt = document.createElement("option");
+    allOpt.value = "all";
+    allOpt.textContent = `All Catalogs (${groups.length})`;
+    catSel.appendChild(allOpt);
+  }
+  groups.forEach(g => {
+    const opt = document.createElement("option");
+    opt.value = g.key;
+    opt.textContent = g.label;
+    catSel.appendChild(opt);
+  });
+
+  if (groups.length <= 1) {
+    searchCatalogFilter = groups[0]?.key || "all";
+  } else if (prevCat === "all" || groups.some(g => g.key === prevCat)) {
+    searchCatalogFilter = prevCat;
+  } else {
+    searchCatalogFilter = "all";
+  }
+  catSel.value = searchCatalogFilter;
+  catSel.classList.toggle("is-active", groups.length > 1 && searchCatalogFilter !== "all");
+  refreshSearchTypeOptions(preserveSelection);
 }
 
 function openSearchOverlay() {
   initSearchOverlay();
+  refreshSearchControls(true);
   const searchView = document.getElementById("searchView");
   const overlayIn = document.getElementById("overlaySearchInput");
   const topInput = document.getElementById("globalSearch");
@@ -4805,7 +5081,8 @@ function openSearchOverlay() {
   if (overlayIn) {
     if (!overlayIn.value && topInput?.value) overlayIn.value = topInput.value;
     if (overlayClear) overlayClear.classList.toggle("hidden", !overlayIn.value.trim());
-    if (!overlayIn.value.trim() && !searchResultsCache.all.length) {
+    if (!overlayIn.value.trim() && !searchFetchedByGroup.size) {
+      updateSearchStatusLine("");
       const grid = document.getElementById("searchGrid");
       if (grid) grid.innerHTML = `<div class="empty-msg" style="grid-column:1/-1;">Search movies and TV shows.</div>`;
     }
@@ -4834,7 +5111,11 @@ function closeSearchOverlay(clearQuery = false) {
     if (topInput) topInput.value = "";
     document.getElementById("overlayClearSearchBtn")?.classList.add("hidden");
     document.getElementById("clearSearchBtn")?.classList.add("hidden");
+    searchReqToken++;
+    searchLastQuery = "";
+    searchFetchedByGroup = new Map();
     searchResultsCache = { all: [], movie: [], series: [] };
+    updateSearchStatusLine("");
   }
   if (!searchView || searchView.classList.contains("hidden")) {
     syncBodyScrollLock();
@@ -4858,7 +5139,11 @@ function handleSearchInput() {
   document.getElementById("overlayClearSearchBtn")?.classList.toggle("hidden", !val);
   document.getElementById("clearSearchBtn")?.classList.toggle("hidden", !val);
   if (!val) {
+    searchReqToken++;
+    searchLastQuery = "";
+    searchFetchedByGroup = new Map();
     searchResultsCache = { all: [], movie: [], series: [] };
+    updateSearchStatusLine("");
     const grid = document.getElementById("searchGrid");
     if (grid) grid.innerHTML = `<div class="empty-msg" style="grid-column:1/-1;">Search movies and TV shows.</div>`;
   }
@@ -4869,27 +5154,68 @@ function clearSearch() {
 }
 
 function setSearchFilter(mode) {
-  searchFilterMode = mode;
-  document.getElementById("searchFilterAll").classList.toggle("active", mode === "all");
-  document.getElementById("searchFilterMovie").classList.toggle("active", mode === "movie");
-  document.getElementById("searchFilterSeries").classList.toggle("active", mode === "series");
+  searchFilterMode = mode || "all";
+  const typeSel = document.getElementById("searchTypeSelect");
+  if (typeSel) {
+    typeSel.value = searchFilterMode;
+    typeSel.classList.toggle("is-active", searchFilterMode !== "all");
+  }
   renderSearchGrid();
 }
 
 function renderSearchGrid() {
   const grid = document.getElementById("searchGrid");
-  const list = searchResultsCache[searchFilterMode] || [];
+  if (!grid) return;
+
+  const groups = getEffectiveSearchCatalogGroups();
+  const activeGroups = searchCatalogFilter === "all"
+    ? groups
+    : groups.filter(g => g.key === searchCatalogFilter);
+
+  const anyLoading = activeGroups.some(g => searchFetchedByGroup.get(g.key)?.status === "loading");
+  const collected = [];
+  const seenIds = new Set();
+
+  if (searchCatalogFilter !== "all" && activeGroups.length === 1) {
+    const entry = searchFetchedByGroup.get(activeGroups[0].key);
+    const items = entry?.items || [];
+    for (const x of items) {
+      if (searchFilterMode !== "all" && x.type !== searchFilterMode) continue;
+      if (seenIds.has(x.id)) continue;
+      seenIds.add(x.id);
+      collected.push(x);
+    }
+  } else {
+    const merged = [];
+    activeGroups.forEach(g => {
+      const entry = searchFetchedByGroup.get(g.key);
+      if (!entry?.items?.length) return;
+      entry.items.forEach(x => {
+        if (searchFilterMode !== "all" && x.type !== searchFilterMode) return;
+        merged.push(x);
+      });
+    });
+    merged.sort((a, b) => (b._searchScore || 0) - (a._searchScore || 0));
+    for (const x of merged) {
+      if (seenIds.has(x.id)) continue;
+      seenIds.add(x.id);
+      collected.push(x);
+      if (collected.length >= 60) break;
+    }
+  }
+
+  searchResultsCache[searchFilterMode] = collected;
   grid.innerHTML = "";
-  if (!list.length) {
-    grid.innerHTML = `<div class="empty-msg" style="grid-column:1/-1;">No results found.</div>`;
+  if (!collected.length) {
+    grid.innerHTML = `<div class="empty-msg" style="grid-column:1/-1;">${anyLoading ? "Searching..." : "No results found."}</div>`;
     return;
   }
-  list.forEach(x => {
+  collected.forEach(x => {
     grid.appendChild(createPosterCard({ _id: x.id, name: x.name, type: x.type, poster: x.poster, background: x.background }, false));
   });
 }
 
-async function runSearch() {
+async function runSearch(incrementalForMissing = false) {
   const overlayIn = document.getElementById("overlaySearchInput");
   const topInput = document.getElementById("globalSearch");
   const q = (overlayIn ? overlayIn.value : (topInput?.value || "")).trim();
@@ -4903,44 +5229,105 @@ async function runSearch() {
   if (searchView && searchView.classList.contains("hidden")) {
     openSearchOverlay();
   }
-  if (overlayIn) {
+  if (overlayIn && !incrementalForMissing) {
     try { overlayIn.blur(); } catch (e) {}
   }
-  if (searchView) searchView.scrollTop = 0;
+  if (searchView && !incrementalForMissing) searchView.scrollTop = 0;
 
-  const grid = document.getElementById("searchGrid");
-  grid.innerHTML = `<div class="empty-msg" style="grid-column:1/-1;">Searching...</div>`;
-
-  try {
-    const [m, s] = await Promise.all([
-      fetch(`${CINEMETA}/catalog/movie/top/search=${encodeURIComponent(q)}.json`).then(r => r.json()).catch(() => ({ metas: [] })),
-      fetch(`${CINEMETA}/catalog/series/top/search=${encodeURIComponent(q)}.json`).then(r => r.json()).catch(() => ({ metas: [] }))
-    ]);
-
-    const norm = str => String(str || "").toLowerCase().replace(/[^a-z0-9]/g, "");
-    const nq = norm(q);
-    const cleanList = (arr, fallbackType) => (arr || [])
-      .filter(x => x && x.id && x.poster && /^https?:\/\//i.test(x.poster))
-      .map((x, idx) => {
-        const nx = norm(x.name);
-        let score = Math.max(0, 40 - idx * 3);
-        if (nx === nq) score += 35;
-        else if (nx.startsWith(nq)) score += 16;
-        const rating = parseFloat(x.imdbRating);
-        if (Number.isFinite(rating) && rating > 0) score += rating * 4;
-        if (x.releaseInfo) score += 4;
-        return { ...x, type: x.type || fallbackType, _searchScore: score };
-      });
-
-    const movies = cleanList(m.metas, "movie").slice(0, 24);
-    const series = cleanList(s.metas, "series").slice(0, 24);
-    const all = [...movies, ...series].sort((a, b) => b._searchScore - a._searchScore).slice(0, 36);
-
-    searchResultsCache = { all, movie: movies, series };
-    setSearchFilter(searchFilterMode);
-  } catch (e) {
-    grid.innerHTML = `<div class="empty-msg" style="grid-column:1/-1;">Search failed.</div>`;
+  const isSameQuery = incrementalForMissing && q === searchLastQuery;
+  const myToken = ++searchReqToken;
+  searchLastQuery = q;
+  if (!isSameQuery) {
+    searchFetchedByGroup = new Map();
+    searchResultsCache = { all: [], movie: [], series: [] };
   }
+
+  const allGroups = getEffectiveSearchCatalogGroups();
+  const targetGroups = (searchCatalogFilter === "all"
+    ? allGroups.slice(0, 12)
+    : allGroups.filter(g => g.key === searchCatalogFilter)
+  ).filter(g => !isSameQuery || !searchFetchedByGroup.has(g.key));
+
+  if (!targetGroups.length) {
+    renderSearchGrid();
+    return;
+  }
+
+  targetGroups.forEach(g => searchFetchedByGroup.set(g.key, { items: [], status: "loading" }));
+  if (!isSameQuery) {
+    const grid = document.getElementById("searchGrid");
+    if (grid) grid.innerHTML = `<div class="empty-msg" style="grid-column:1/-1;">Searching...</div>`;
+  } else {
+    renderSearchGrid();
+  }
+
+  const norm = str => String(str || "").toLowerCase().replace(/[^a-z0-9]/g, "");
+  const nq = norm(q);
+  const scoreMetas = (arr, fallbackType, isCinemeta) => (arr || [])
+    .filter(x => x && (x.id || x._id) && x.poster && /^https?:\/\//i.test(x.poster))
+    .map((x, idx) => {
+      const mid = x.id || x._id;
+      const nx = norm(x.name);
+      let score = Math.max(0, 42 - idx * 3);
+      if (nx === nq) score += 35;
+      else if (nx.startsWith(nq)) score += 16;
+      const rating = parseFloat(x.imdbRating);
+      if (Number.isFinite(rating) && rating > 0) score += rating * 4;
+      if (x.releaseInfo) score += 4;
+      if (isCinemeta) score += 2;
+      return { ...x, id: mid, type: x.type || fallbackType, _searchScore: score };
+    });
+
+  const fetchOneCatalog = async def => {
+    const ctrl = new AbortController();
+    const t = setTimeout(() => ctrl.abort(), def.baseUrl === CINEMETA ? 8000 : 15000);
+    const url = `${def.baseUrl}/catalog/${encodeURIComponent(def.type)}/${encodeURIComponent(def.id)}/search=${encodeURIComponent(q)}.json`;
+    try {
+      const res = def.baseUrl === CINEMETA
+        ? await fetch(url, { signal: ctrl.signal })
+        : await proxiedFetch(url, { signal: ctrl.signal });
+      if (!res.ok) return [];
+      const data = await res.json();
+      return scoreMetas(data?.metas || [], def.type, def.baseUrl === CINEMETA).slice(0, 24);
+    } catch (e) {
+      return [];
+    } finally {
+      clearTimeout(t);
+    }
+  };
+
+  let remaining = targetGroups.length;
+  const refreshStatus = () => {
+    if (myToken !== searchReqToken) return;
+    if (remaining > 0 && targetGroups.length > 1) {
+      updateSearchStatusLine(`Searching ${remaining} more catalog${remaining === 1 ? "" : "s"}…`);
+    } else {
+      updateSearchStatusLine("");
+    }
+  };
+  refreshStatus();
+
+  await Promise.all(targetGroups.map(async grp => {
+    const perTypeLists = await Promise.all(grp.catalogs.slice(0, 4).map(fetchOneCatalog));
+    if (myToken !== searchReqToken) return;
+    const seen = new Set();
+    const combined = [];
+    // Interleave results across types within the group (preserving each catalog's ranking)
+    const maxLen = perTypeLists.reduce((m, a) => Math.max(m, a.length), 0);
+    for (let i = 0; i < maxLen; i++) {
+      for (const arr of perTypeLists) {
+        const item = arr[i];
+        if (!item || seen.has(item.id)) continue;
+        seen.add(item.id);
+        combined.push(item);
+      }
+    }
+    searchFetchedByGroup.set(grp.key, { items: combined.slice(0, 48), status: "done" });
+    remaining--;
+    refreshSearchTypeOptions(true);
+    refreshStatus();
+    renderSearchGrid();
+  }));
 }
 
 // --- Detail Page & Trailers ---
