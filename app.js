@@ -7,7 +7,7 @@ if (typeof Promise.withResolvers !== "function") {
   };
 }
 
-const APP_VERSION = "v0.4.40";
+const APP_VERSION = "v0.4.41";
 
 // --- Persistent Crash Log Ring Buffer (survives iOS Jetsam reloads) ---
 const CRASH_LOG_KEY = "vanta_crash_log";
@@ -710,6 +710,10 @@ let langMismatchAttempts = 0;
 let langMismatchRejectedSizes = new Set();
 let currentSubFetchKey = "";
 let currentSubHasHashMatch = false;
+let currentSubFetchToken = 0;
+let currentSubPendingCount = 0;
+let currentSubApplyToken = 0;
+let activeSubIsSynced = false;
 let activeFriendBannerMeta = null;
 let currentStreamIgnoreLang = false;
 let sessionIgnoreLangPref = false;
@@ -3535,7 +3539,7 @@ async function syncAccount() {
       const hasSubs = resources.some(r => r === "subtitles" || r?.name === "subtitles");
       const hasMeta = resources.some(r => r === "meta" || r?.name === "meta");
 
-      if (hasSubs) subtitleAddons.push({ name, baseUrl });
+      if (hasSubs) subtitleAddons.push({ name, baseUrl, _isFallback: false });
 
       if (hasMeta) {
         const metaResObj = resources.find(r => typeof r === "object" && r?.name === "meta");
@@ -3571,9 +3575,9 @@ async function syncAccount() {
       }
     });
 
-    // Always keep OpenSubtitles v3 available as a CORS-friendly subtitle source
+    // Always keep OpenSubtitles v3 available as a CORS-friendly fallback subtitle source
     if (!subtitleAddons.some(a => a.baseUrl.includes("opensubtitles-v3.strem.io"))) {
-      subtitleAddons.push({ name: "OpenSubtitles v3", baseUrl: FALLBACK_SUB_ADDON });
+      subtitleAddons.push({ name: "OpenSubtitles v3", baseUrl: FALLBACK_SUB_ADDON, _isFallback: true });
     }
 
     stremioHomeCatalogDefs = [];
@@ -4517,7 +4521,7 @@ async function ensureCustomAddonManifestsSynced() {
   if (!list.length) return;
   let changed = false;
   await Promise.all(list.map(async addon => {
-    if (Array.isArray(addon.catalogs)) return;
+    if (Array.isArray(addon.catalogs) && typeof addon.hasSubs === "boolean") return;
     try {
       const ctrl = new AbortController();
       const t = setTimeout(() => ctrl.abort(), 5000);
@@ -4528,6 +4532,7 @@ async function ensureCustomAddonManifestsSynced() {
       if (manifest?.name) addon.name = String(manifest.name).trim();
       const resources = manifest?.resources || [];
       addon.hasStream = resources.some(r => r === "stream" || r?.name === "stream");
+      addon.hasSubs = resources.some(r => r === "subtitles" || r?.name === "subtitles");
       const streamRes = resources.find(r => typeof r === "object" && r?.name === "stream");
       const mTypes = streamRes?.types || manifest?.types;
       const mPrefixes = streamRes?.idPrefixes || manifest?.idPrefixes;
@@ -7243,6 +7248,7 @@ async function addCustomStreamAddon() {
   let idPrefixes = ["tt"];
   let catalogs = [];
   let hasStream = true;
+  let hasSubs = false;
 
   try {
     const ctrl = new AbortController();
@@ -7254,6 +7260,7 @@ async function addCustomStreamAddon() {
       if (manifest?.name) name = String(manifest.name).trim();
       const resources = manifest?.resources || [];
       hasStream = resources.length ? resources.some(r => r === "stream" || r?.name === "stream") : true;
+      hasSubs = resources.some(r => r === "subtitles" || r?.name === "subtitles");
       const streamRes = resources.find(r => typeof r === "object" && r?.name === "stream");
       const mTypes = streamRes?.types || manifest?.types;
       const mPrefixes = streamRes?.idPrefixes || manifest?.idPrefixes;
@@ -7277,7 +7284,7 @@ async function addCustomStreamAddon() {
     }
   } catch (e) {}
 
-  list.push({ name, baseUrl: norm.baseUrl, manifestUrl: norm.manifestUrl, types, idPrefixes, catalogs, hasStream });
+  list.push({ name, baseUrl: norm.baseUrl, manifestUrl: norm.manifestUrl, types, idPrefixes, catalogs, hasStream, hasSubs });
   saveCustomAddonStore(list);
   liveLoaded = false;
   rebuildCatalogDefsWithCustom();
@@ -7323,6 +7330,58 @@ function getCustomStreamAddons() {
         idPrefixes: Array.isArray(a.idPrefixes) && a.idPrefixes.length ? a.idPrefixes : ["tt"]
       };
     });
+}
+
+function isSyncSubtitleAddonName(nameOrUrl) {
+  return /subtitles?[\s._-]*sync|subsync|autosync|alass|ffsubsync/i.test(String(nameOrUrl || ""));
+}
+
+function getCustomSubtitleAddons() {
+  return loadCustomAddonStore()
+    .filter(a => a.hasSubs === true)
+    .map((a, idx) => {
+      const baseName = a.name || fallbackAddonName(a.baseUrl, idx);
+      return {
+        name: /\(Vanta\)$/i.test(baseName) ? baseName : `${baseName} (Vanta)`,
+        baseUrl: a.baseUrl,
+        _isCustom: true,
+        _isFallback: false
+      };
+    });
+}
+
+function getEffectiveSubtitleAddons() {
+  const custom = getCustomSubtitleAddons();
+  const mode = getCustomAddonMode();
+  const base = (mode === "override" && custom.length) ? [] : subtitleAddons;
+  const merged = [];
+  const seen = new Set();
+  const pushUnique = a => {
+    if (!a?.baseUrl) return;
+    const key = String(a.baseUrl).replace(/\/+$/, "").toLowerCase();
+    if (seen.has(key)) return;
+    seen.add(key);
+    merged.push({
+      name: a.name || "Subtitles",
+      baseUrl: a.baseUrl,
+      _isCustom: Boolean(a._isCustom),
+      _isFallback: Boolean(a._isFallback),
+      _isSyncAddon: isSyncSubtitleAddonName(`${a.name || ""} ${a.baseUrl || ""}`)
+    });
+  };
+  custom.forEach(pushUnique);
+  base.forEach(pushUnique);
+  if (!merged.length) {
+    pushUnique({ name: "OpenSubtitles v3", baseUrl: FALLBACK_SUB_ADDON, _isFallback: true });
+  }
+  return merged;
+}
+
+function getSubtitlePriorityRank(sub) {
+  const hay = `${sub?._source || ""} ${sub?.id || ""} ${sub?.title || ""} ${sub?.label || ""}`;
+  if (sub?._isSyncAddon || /\bsynced\b/i.test(hay)) return 0;
+  if (sub?._isFallback || String(sub?._addonBaseUrl || "").includes("opensubtitles-v3.strem.io")) return 2;
+  return 1;
 }
 
 function getEffectiveStreamAddons(isLive = false, preferredSource = null) {
@@ -8097,12 +8156,12 @@ async function openDownloadPicker(type, videoId, title, poster, showTitle = "", 
       if (!navigator.onLine || !videoId) return null;
       const mediaType = type || (videoId.includes(":") ? "series" : "movie");
       const prefLang = getPreferredSubLang();
-      const addons = subtitleAddons.length ? subtitleAddons : [{ name: "OpenSubtitles v3", baseUrl: FALLBACK_SUB_ADDON }];
+      const addons = getEffectiveSubtitleAddons();
       try {
         const reqs = addons.map(a =>
           proxiedFetch(`${a.baseUrl}/subtitles/${mediaType}/${videoId}.json`)
             .then(r => r.json())
-            .then(d => (d.subtitles || []).map(s => ({ ...s, _source: a.name })))
+            .then(d => (d.subtitles || []).map(s => ({ ...s, _source: a.name, _addonBaseUrl: a.baseUrl, _isFallback: a._isFallback, _isSyncAddon: a._isSyncAddon })))
             .catch(() => [])
         );
         const all = (await Promise.all(reqs)).flat().filter(s => s.url);
@@ -8112,9 +8171,7 @@ async function openDownloadPicker(type, videoId, title, poster, showTitle = "", 
           const aM = langRe.test(a.lang || "") ? 0 : 1;
           const bM = langRe.test(b.lang || "") ? 0 : 1;
           if (aM !== bM) return aM - bM;
-          const aO = (a._source || "").includes("OpenSubtitles") ? 0 : 1;
-          const bO = (b._source || "").includes("OpenSubtitles") ? 0 : 1;
-          return aO - bO;
+          return getSubtitlePriorityRank(a) - getSubtitlePriorityRank(b);
         });
         const best = sorted[0];
         return best ? { lang: getLanguageName(best.lang || "eng"), source: best._source || "Add-on" } : null;
@@ -8776,12 +8833,12 @@ async function fetchBestSubtitleForOffline(type, videoId) {
   if (!navigator.onLine || !videoId) return [];
   const mediaType = type || (videoId.includes(":") ? "series" : "movie");
   const prefLang = getPreferredSubLang();
-  const addons = subtitleAddons.length ? subtitleAddons : [{ name: "OpenSubtitles v3", baseUrl: FALLBACK_SUB_ADDON }];
+  const addons = getEffectiveSubtitleAddons();
   try {
     const reqs = addons.map(a =>
       proxiedFetch(`${a.baseUrl}/subtitles/${mediaType}/${videoId}.json`)
         .then(r => r.json())
-        .then(d => (d.subtitles || []).map(s => ({ ...s, _source: a.name })))
+        .then(d => (d.subtitles || []).map(s => ({ ...s, _source: a.name, _addonBaseUrl: a.baseUrl, _isFallback: a._isFallback, _isSyncAddon: a._isSyncAddon })))
         .catch(() => [])
     );
     const all = (await Promise.all(reqs)).flat().filter(s => s.url);
@@ -8792,9 +8849,7 @@ async function fetchBestSubtitleForOffline(type, videoId) {
       const aMatch = langRe.test(a.lang || "") ? 0 : 1;
       const bMatch = langRe.test(b.lang || "") ? 0 : 1;
       if (aMatch !== bMatch) return aMatch - bMatch;
-      const aOpen = (a._source || "").includes("OpenSubtitles") ? 0 : 1;
-      const bOpen = (b._source || "").includes("OpenSubtitles") ? 0 : 1;
-      return aOpen - bOpen;
+      return getSubtitlePriorityRank(a) - getSubtitlePriorityRank(b);
     });
 
     for (const sub of sorted.slice(0, 3)) {
@@ -11275,6 +11330,9 @@ async function startPlayback(item, type, videoId, title, startAtSec, backdropUrl
   langMismatchRejectedSizes = new Set();
   currentSubFetchKey = "";
   currentSubHasHashMatch = false;
+  currentSubFetchToken++;
+  currentSubPendingCount = 0;
+  currentSubApplyToken++;
   currentStreamIgnoreLang = false;
   sessionIgnoreLangPref = false;
   currentStreamAudioIsForeign = false;
@@ -12523,6 +12581,7 @@ function getPreferredSubLangRegex() {
 function detectSubtitleBadges(sub) {
   const hay = `${sub.id || ""} ${sub.url || ""} ${sub.title || ""} ${sub.label || ""}`;
   const badges = [];
+  if (sub._isSyncAddon || /\bsynced\b|\bsub[\s._-]?sync\b/i.test(hay)) badges.push("Synced");
   if (/\b(sdh|hi|hearing[\s._-]?impaired|cc)\b/i.test(hay)) badges.push("SDH");
   if (/\bforced\b/i.test(hay)) badges.push("Forced");
   return badges;
@@ -12730,100 +12789,165 @@ async function computeDirectMp4OpenSubtitlesHash(url, knownSize = 0) {
   }
 }
 
+function isSubtitlesSheetCurrentlyOpen() {
+  const bd = document.getElementById("bottomSheet");
+  const ttl = document.getElementById("sheetTitle");
+  return Boolean(bd && !bd.classList.contains("hidden") && bd.classList.contains("is-open") && ttl?.textContent === "Subtitles");
+}
+
 async function fetchSubtitles(type, videoId, sessionId = null, metaExtras = null) {
   const extras = (metaExtras && typeof metaExtras === "object") ? metaExtras : {};
   const hasHash = Boolean(extras.videoHash);
   const hasExtras = Boolean(extras.videoHash || (extras.videoSize > 0) || extras.filename);
   const fetchKey = `${type}|${videoId}|${extras.videoHash || ""}|${extras.videoSize || 0}|${extras.filename || ""}`;
-  if (fetchKey === currentSubFetchKey && availableSubtitles.length > 0) return;
+  if (fetchKey === currentSubFetchKey && availableSubtitles.length > 0 && currentSubPendingCount === 0) return;
   if (!hasHash && currentSubHasHashMatch && availableSubtitles.length > 0) return;
   currentSubFetchKey = fetchKey;
 
-  const addons = subtitleAddons.length ? subtitleAddons : [{ name: "OpenSubtitles v3", baseUrl: FALLBACK_SUB_ADDON }];
-  const reqs = addons.map(async a => {
-    const primaryUrl = hasExtras ? buildStremioSubtitleUrl(a.baseUrl, type, videoId, extras) : buildStremioSubtitleUrl(a.baseUrl, type, videoId, null);
-    let subs = [];
-    let matchedWithExtras = false;
+  const myFetchToken = ++currentSubFetchToken;
+  const addons = getEffectiveSubtitleAddons();
+  currentSubPendingCount = addons.length;
+  const collectedByAddon = new Map();
+  let filterInitialized = false;
+
+  const fetchJsonWithTimeout = async (url, ms = 14000) => {
+    const ctrl = new AbortController();
+    const timer = setTimeout(() => ctrl.abort(), ms);
     try {
-      const r = await proxiedFetch(primaryUrl);
-      if (r.ok) {
-        const d = await r.json();
-        if (Array.isArray(d?.subtitles) && d.subtitles.length) {
-          subs = d.subtitles;
-          matchedWithExtras = hasExtras;
+      const r = await proxiedFetch(url, { signal: ctrl.signal });
+      if (!r.ok) return null;
+      return await r.json();
+    } catch (e) {
+      return null;
+    } finally {
+      clearTimeout(timer);
+    }
+  };
+
+  const mergeAndApplyIncremental = async (justArrivedSyncAddon = false) => {
+    if (myFetchToken !== currentSubFetchToken) return;
+    if (sessionId && sessionId !== playbackSessionId) return;
+
+    const all = [];
+    for (let i = 0; i < addons.length; i++) {
+      const list = collectedByAddon.get(i);
+      if (list?.length) all.push(...list);
+    }
+
+    const prefLang = getPreferredSubLang();
+    const langRe = getPreferredSubLangRegex();
+
+    // Sort first so deduplication preserves the highest-priority (synced / user-installed / hash-matched) source
+    all.sort((a, b) => {
+      const aMatch = (prefLang === "any" || langRe.test(a._normLang || a.lang || "")) ? 0 : 1;
+      const bMatch = (prefLang === "any" || langRe.test(b._normLang || b.lang || "")) ? 0 : 1;
+      if (aMatch !== bMatch) return aMatch - bMatch;
+      const aPrio = getSubtitlePriorityRank(a);
+      const bPrio = getSubtitlePriorityRank(b);
+      if (aPrio !== bPrio) return aPrio - bPrio;
+      const aHash = a._hashMatched ? 0 : 1;
+      const bHash = b._hashMatched ? 0 : 1;
+      if (aHash !== bHash) return aHash - bHash;
+      return (a._addonRank || 0) - (b._addonRank || 0);
+    });
+
+    const seenUrls = new Set();
+    const deduped = [];
+    for (const s of all) {
+      if (!s.url || seenUrls.has(s.url)) continue;
+      seenUrls.add(s.url);
+      deduped.push(s);
+      if (deduped.length >= 120) break;
+    }
+
+    availableSubtitles = deduped;
+
+    if (hasHash && availableSubtitles.some(s => s._hashMatched)) {
+      currentSubHasHashMatch = true;
+    }
+
+    if (!filterInitialized || activeSubLangFilter === "all") {
+      if (prefLang !== "any" && availableSubtitles.some(s => s._normLang === prefLang)) {
+        activeSubLangFilter = prefLang;
+        filterInitialized = true;
+      } else if (!filterInitialized) {
+        activeSubLangFilter = "all";
+      }
+    }
+
+    if (isSubtitlesSheetCurrentlyOpen()) {
+      openSubtitlesSheet();
+    }
+
+    if (!userTouchedSubtitles && availableSubtitles.length > 0) {
+      const autoMode = localStorage.getItem("vanta_auto_subs") || "off";
+      const autoEligible = autoMode === "on" || (autoMode === "foreign" && currentStreamAudioIsForeign);
+      if (autoEligible && activeSubLabel !== "Off") {
+        const prefSub = getPreferredSubLang();
+        const subLangRe = getLangRegex(prefSub);
+        if (justArrivedSyncAddon && !activeSubIsSynced) {
+          const bestSync = availableSubtitles.find(s =>
+            getSubtitlePriorityRank(s) === 0 && (prefSub === "any" || subLangRe.test(normalizeLangCode(s.lang || "")))
+          );
+          if (bestSync && bestSync.url !== activeSubId) {
+            await applyExternalSubtitle(bestSync, true, sessionId);
+            return;
+          }
+        }
+        if (extras.allowAutoUpgrade && hasHash && !activeSubIsSynced) {
+          const bestHash = availableSubtitles.find(s =>
+            s._hashMatched && (prefSub === "any" || subLangRe.test(normalizeLangCode(s.lang || "")))
+          );
+          if (bestHash && bestHash.url !== activeSubId) {
+            await applyExternalSubtitle(bestHash, true, sessionId);
+            return;
+          }
         }
       }
-    } catch (e) {}
-    if (!subs.length && hasExtras) {
-      try {
-        const r2 = await proxiedFetch(buildStremioSubtitleUrl(a.baseUrl, type, videoId, null));
-        if (r2.ok) {
-          const d2 = await r2.json();
-          if (Array.isArray(d2?.subtitles)) subs = d2.subtitles;
-        }
-      } catch (e) {}
+      if (activeSubLabel === "Off") {
+        await maybeAutoLoadSubtitles(sessionId);
+      }
     }
-    return subs.map((s, idx) => ({
+  };
+
+  await Promise.all(addons.map(async (a, addonIdx) => {
+    const primaryUrl = hasExtras
+      ? buildStremioSubtitleUrl(a.baseUrl, type, videoId, extras)
+      : buildStremioSubtitleUrl(a.baseUrl, type, videoId, null);
+    let subs = [];
+    let matchedWithExtras = false;
+    const timeoutMs = a._isSyncAddon ? 16000 : 10000;
+    const d = await fetchJsonWithTimeout(primaryUrl, timeoutMs);
+    if (Array.isArray(d?.subtitles) && d.subtitles.length) {
+      subs = d.subtitles;
+      matchedWithExtras = hasExtras;
+    }
+    if (!subs.length && hasExtras) {
+      const d2 = await fetchJsonWithTimeout(buildStremioSubtitleUrl(a.baseUrl, type, videoId, null), 10000);
+      if (Array.isArray(d2?.subtitles)) subs = d2.subtitles;
+    }
+    if (myFetchToken !== currentSubFetchToken) return;
+    if (sessionId && sessionId !== playbackSessionId) return;
+
+    const mapped = subs.filter(s => s && s.url).map((s, idx) => ({
       ...s,
       _source: a.name,
+      _addonBaseUrl: a.baseUrl,
+      _isFallback: Boolean(a._isFallback),
+      _isSyncAddon: Boolean(a._isSyncAddon),
       _normLang: normalizeLangCode(s.lang || ""),
       _hashMatched: Boolean(hasHash && matchedWithExtras),
       _addonRank: idx
     }));
-  });
+    collectedByAddon.set(addonIdx, mapped);
+    currentSubPendingCount = Math.max(0, currentSubPendingCount - 1);
+    await mergeAndApplyIncremental(Boolean(a._isSyncAddon && mapped.length > 0));
+  }));
 
-  const all = (await Promise.all(reqs)).flat().filter(s => s.url);
-  if (sessionId && sessionId !== playbackSessionId) return;
-
-  // Deduplicate by URL, keeping the highest-priority (hash-matched) entry
-  const seenUrls = new Set();
-  const deduped = [];
-  for (const s of all) {
-    if (seenUrls.has(s.url)) continue;
-    seenUrls.add(s.url);
-    deduped.push(s);
+  if (myFetchToken === currentSubFetchToken) {
+    currentSubPendingCount = 0;
+    if (isSubtitlesSheetCurrentlyOpen()) openSubtitlesSheet();
   }
-
-  const prefLang = getPreferredSubLang();
-  const langRe = getPreferredSubLangRegex();
-
-  // Prioritize preferred subtitle language, hash-matched release tracks, and OpenSubtitles v3
-  availableSubtitles = deduped.sort((a, b) => {
-    const aMatch = (prefLang === "any" || langRe.test(a._normLang || a.lang || "")) ? 0 : 1;
-    const bMatch = (prefLang === "any" || langRe.test(b._normLang || b.lang || "")) ? 0 : 1;
-    if (aMatch !== bMatch) return aMatch - bMatch;
-    const aHash = a._hashMatched ? 0 : 1;
-    const bHash = b._hashMatched ? 0 : 1;
-    if (aHash !== bHash) return aHash - bHash;
-    const aOpen = (a._source || "").includes("OpenSubtitles") ? 0 : 1;
-    const bOpen = (b._source || "").includes("OpenSubtitles") ? 0 : 1;
-    if (aOpen !== bOpen) return aOpen - bOpen;
-    return (a._addonRank || 0) - (b._addonRank || 0);
-  }).slice(0, 120);
-
-  if (hasHash && availableSubtitles.some(s => s._hashMatched)) {
-    currentSubHasHashMatch = true;
-  }
-
-  activeSubLangFilter = (prefLang !== "any" && availableSubtitles.some(s => s._normLang === prefLang)) ? prefLang : "all";
-
-  if (extras.allowAutoUpgrade && hasHash && !userTouchedSubtitles && activeSubLabel !== "Off") {
-    const autoMode = localStorage.getItem("vanta_auto_subs") || "off";
-    const autoEligible = autoMode === "on" || (autoMode === "foreign" && currentStreamAudioIsForeign);
-    if (autoEligible) {
-      const prefSub = getPreferredSubLang();
-      const subLangRe = getLangRegex(prefSub);
-      const bestHash = availableSubtitles.find(s =>
-        s._hashMatched && (prefSub === "any" || subLangRe.test(normalizeLangCode(s.lang || "")))
-      );
-      if (bestHash && bestHash.url !== activeSubId) {
-        await applyExternalSubtitle(bestHash, true, sessionId);
-        return;
-      }
-    }
-  }
-
-  await maybeAutoLoadSubtitles(sessionId);
 }
 
 function stopSubtitleRaf() {
@@ -12856,6 +12980,7 @@ function clearSubtitles() {
   }
   activeSubLabel = "Off";
   activeSubId = "";
+  activeSubIsSynced = false;
   lastRenderedSubText = "";
   subWindowMinT = Infinity;
   subWindowMaxT = -Infinity;
@@ -12903,11 +13028,32 @@ function parseSrtOrVtt(raw) {
 
 async function applyExternalSubtitle(sub, silent = false, sessionId = null) {
   if (!sub) { clearSubtitles(); return false; }
-  if (!silent) clearSubtitles();
+  const myApplyToken = ++currentSubApplyToken;
+  const isSyncedTrack = getSubtitlePriorityRank(sub) === 0;
+  const langLabel = getLanguageName(sub.lang || "On");
+  let loadingToastTimer = null;
+
+  if (!silent) {
+    clearSubtitles();
+    if (isSyncedTrack) {
+      showToast(`Syncing ${langLabel} subtitles…`, 15000);
+    } else {
+      loadingToastTimer = setTimeout(() => {
+        if (myApplyToken === currentSubApplyToken) {
+          showToast(`Loading ${langLabel} subtitles…`, 10000);
+        }
+      }, 400);
+    }
+  }
+
+  const ctrl = new AbortController();
+  const timeoutMs = isSyncedTrack ? 28000 : 12000;
+  const reqTimer = setTimeout(() => ctrl.abort(), timeoutMs);
   try {
-    const res = await proxiedFetch(sub.url);
+    const res = await proxiedFetch(sub.url, { signal: ctrl.signal });
     if (!res.ok) throw new Error("HTTP " + res.status);
     const text = await res.text();
+    if (myApplyToken !== currentSubApplyToken) return false;
     if (sessionId && sessionId !== playbackSessionId) return false;
     if (silent && userTouchedSubtitles) return false;
     const cues = parseSrtOrVtt(text);
@@ -12918,20 +13064,27 @@ async function applyExternalSubtitle(sub, silent = false, sessionId = null) {
     clearSubtitles();
     parsedSubCues = cues;
     activeSubId = sub.url || sub.id || "";
-    activeSubLabel = getLanguageName(sub.lang || "On");
+    activeSubLabel = langLabel;
+    activeSubIsSynced = isSyncedTrack;
     if (isNativeSubSurfaceActive()) enableNativePiPSubtitles();
     else {
       updateSubtitleOverlay();
       startSubtitleRaf();
     }
-    if (!silent) showToast(`Loaded ${activeSubLabel} subtitles`);
+    if (!silent) showToast(isSyncedTrack ? `Loaded synced ${activeSubLabel} subtitles` : `Loaded ${activeSubLabel} subtitles`);
     return true;
   } catch (e) {
+    if (myApplyToken !== currentSubApplyToken) return false;
     if (!silent) {
       activeSubLabel = "Off";
-      showToast("Couldn't load that subtitle track. Try another one from the list.");
+      showToast(e?.name === "AbortError"
+        ? "Subtitle sync timed out. Try another track from the list."
+        : "Couldn't load that subtitle track. Try another one from the list.");
     }
     return false;
+  } finally {
+    clearTimeout(loadingToastTimer);
+    clearTimeout(reqTimer);
   }
 }
 
@@ -13159,12 +13312,16 @@ function openSubtitlesSheet(opts = null) {
     }
   }
 
-  if (availableSubtitles.length) {
+  if (availableSubtitles.length || currentSubPendingCount > 0) {
     const lbl2 = document.createElement("div");
     lbl2.className = "detail-label";
     lbl2.style.marginTop = "10px";
-    lbl2.textContent = "Online Subtitles";
+    lbl2.textContent = currentSubPendingCount > 0
+      ? `Online Subtitles (checking ${currentSubPendingCount} more…)`
+      : "Online Subtitles";
     body.appendChild(lbl2);
+  }
+  if (availableSubtitles.length) {
 
     // Group language filter pills (Preferred language first, then other languages present)
     const prefSub = getPreferredSubLang();
