@@ -1651,8 +1651,8 @@ video {
   text-align: center;
   pointer-events: none;
   background: radial-gradient(circle at center, rgba(11, 12, 22, 0.42) 0%, rgba(11, 12, 22, 0.88) 100%);
-  -webkit-backdrop-filter: blur(18px) saturate(1.15);
-  backdrop-filter: blur(18px) saturate(1.15);
+  -webkit-backdrop-filter: blur(6px) saturate(1.15);
+  backdrop-filter: blur(6px) saturate(1.15);
   opacity: 1;
   visibility: visible;
   transition: opacity 0.28s ease, visibility 0.28s ease;
