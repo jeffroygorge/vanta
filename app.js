@@ -7,7 +7,7 @@ if (typeof Promise.withResolvers !== "function") {
   };
 }
 
-const APP_VERSION = "v0.4.33";
+const APP_VERSION = "v0.4.34";
 
 // --- Persistent Crash Log Ring Buffer (survives iOS Jetsam reloads) ---
 const CRASH_LOG_KEY = "vanta_crash_log";
@@ -12954,6 +12954,7 @@ const PARTY_RATE_DRIFT_SEC = 1.0;
 const PARTY_HARD_SEEK_SEC = 5.0;
 const PARTY_DISCONNECT_GRACE_MS = 60000;
 let trysteroMod = null;
+let trysteroLoadPromise = null;
 const PARTY_NAME_KEY = "vanta_party_name";
 const PARTY_DEVICE_ID_KEY = "vanta_party_device_id";
 let partyRoom = null;
@@ -13544,15 +13545,45 @@ function setPartyDisplayName(rawName) {
 }
 
 async function loadTrystero() {
-  if (!trysteroMod) {
-    trysteroMod = await import("https://esm.run/trystero");
+  if (trysteroMod) return trysteroMod;
+  if (!trysteroLoadPromise) {
+    trysteroLoadPromise = (async () => {
+      const localUrl = new URL("./trystero/trystero.min.mjs", window.location.href).href;
+      const sources = [
+        { label: "local", url: localUrl },
+        { label: "cdn@0.27.0", url: "https://esm.run/trystero@0.27.0" }
+      ];
+      let lastErr = null;
+      for (const src of sources) {
+        try {
+          const mod = await import(src.url);
+          if (mod && typeof mod.joinRoom === "function") {
+            trysteroMod = mod;
+            appendPartyLog("SYS", `Loaded Trystero (${src.label})`);
+            return trysteroMod;
+          }
+          throw new Error("Missing joinRoom export");
+        } catch (err) {
+          lastErr = err;
+          appendPartyLog("WRN", `Trystero load failed (${src.label}): ${err?.message || err}`);
+        }
+      }
+      trysteroLoadPromise = null;
+      throw lastErr || new Error("TRYSTERO_LOAD_FAILED");
+    })();
   }
-  return trysteroMod;
+  return trysteroLoadPromise;
 }
 
 function generatePartyCode() {
   const chars = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789";
   let out = "";
+  if (window.crypto?.getRandomValues) {
+    const bytes = new Uint8Array(6);
+    window.crypto.getRandomValues(bytes);
+    for (let i = 0; i < 6; i++) out += chars[bytes[i] % chars.length];
+    return out;
+  }
   for (let i = 0; i < 6; i++) out += chars[Math.floor(Math.random() * chars.length)];
   return out;
 }
