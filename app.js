@@ -7,7 +7,7 @@ if (typeof Promise.withResolvers !== "function") {
   };
 }
 
-const APP_VERSION = "v0.4.36";
+const APP_VERSION = "v0.4.37";
 
 // --- Persistent Crash Log Ring Buffer (survives iOS Jetsam reloads) ---
 const CRASH_LOG_KEY = "vanta_crash_log";
@@ -511,7 +511,6 @@ function clearWatchdogs() {
   watchdog = null;
   watchdogNoticeTimer = null;
 }
-let mkvNudgeTimer = null;
 let videoCheckTimer = null;
 let hudTimer = null;
 let toastTimer = null;
@@ -686,8 +685,6 @@ function clearVideoSourcesOnly(el = video) {
 }
 
 async function destroyMkvPlayer() {
-  clearTimeout(mkvNudgeTimer);
-  mkvNudgeTimer = null;
   if (mkvLoadAbortController) {
     const ctrl = mkvLoadAbortController;
     mkvLoadAbortController = null;
@@ -10015,6 +10012,7 @@ async function playOfflineDownload(record, opts = {}) {
   syncBodyScrollLock();
   startTelemetryLoop();
   playerOverlay.style.backgroundImage = "none";
+  setPlayerLoaderBranding(null, record.title, record.videoId, false);
   document.getElementById("playerTitle").textContent = record.title;
   document.getElementById("scrubRow").classList.remove("hidden");
   document.getElementById("hudEpisodesBtn").classList.add("hidden");
@@ -10947,6 +10945,46 @@ function updatePlayerHudMeta(isMkvOverride = null, hasAirplayFallbackOverride = 
   }
 }
 
+function setPlayerLoaderBranding(item, fallbackTitle, videoId = "", isLive = false) {
+  const logoEl = document.getElementById("loaderLogo");
+  const titleEl = document.getElementById("loaderTitleFallback");
+  if (!logoEl || !titleEl) return;
+
+  logoEl.onload = null;
+  logoEl.onerror = null;
+
+  const displayName = item?.name || fallbackTitle || "";
+  titleEl.textContent = displayName;
+
+  const imdbId = String(item?._id || item?.id || videoId || "").split(":")[0];
+  const logoUrl = (!isLive && navigator.onLine)
+    ? (item?.logo || (imdbId.startsWith("tt") ? `https://images.metahub.space/logo/medium/${imdbId}/img` : ""))
+    : "";
+
+  if (!logoUrl) {
+    logoEl.classList.add("hidden");
+    logoEl.removeAttribute("src");
+    titleEl.classList.toggle("hidden", !displayName);
+    return;
+  }
+
+  const showLogo = () => {
+    logoEl.classList.remove("hidden");
+    titleEl.classList.add("hidden");
+  };
+  const showFallback = () => {
+    logoEl.classList.add("hidden");
+    titleEl.classList.toggle("hidden", !displayName);
+  };
+
+  logoEl.classList.add("hidden");
+  titleEl.classList.toggle("hidden", !displayName);
+  logoEl.onload = showLogo;
+  logoEl.onerror = showFallback;
+  logoEl.src = logoUrl;
+  if (logoEl.complete && logoEl.naturalWidth > 0) showLogo();
+}
+
 async function startPlayback(item, type, videoId, title, startAtSec, backdropUrl, isLive = false, opts = null) {
   if (!navigator.onLine) {
     showToast("Offline Mode — Connect to the internet to stream.");
@@ -11000,6 +11038,7 @@ async function startPlayback(item, type, videoId, title, startAtSec, backdropUrl
   syncBodyScrollLock();
   startTelemetryLoop();
   playerOverlay.style.backgroundImage = backdropUrl ? `url('${backdropUrl}')` : "none";
+  setPlayerLoaderBranding(item, title, videoId, isLive);
   document.getElementById("playerTitle").textContent = title;
   document.getElementById("scrubRow").classList.toggle("hidden", isLive);
   document.getElementById("hudEpisodesBtn").classList.add("hidden");
@@ -11424,28 +11463,6 @@ async function playSpecificStream(stream, statusMsg, allowAutoFailover, streamOp
           video.addEventListener("canplay", revealHeld, { once: true });
         }
       } else {
-        clearTimeout(mkvNudgeTimer);
-        mkvNudgeTimer = setTimeout(() => {
-          if (myAttempt !== streamAttemptId || mySession !== playbackSessionId || !activeMkvPlayer) return;
-          if (video.readyState < 2 && !playerOverlay.classList.contains("is-playing") && !video.paused) {
-            const cur = video.currentTime || 0;
-            let ahead = 0;
-            if (video.buffered?.length) {
-              for (let bi = 0; bi < video.buffered.length; bi++) {
-                const bs = video.buffered.start(bi);
-                const be = video.buffered.end(bi);
-                if (cur >= bs - 0.5 && be > cur) {
-                  ahead = Math.max(ahead, be - cur);
-                }
-              }
-            }
-            if (ahead >= 3.0) {
-              const nudged = Number((cur + 0.15).toFixed(2));
-              console.warn(`[Vanta] MKV readyState=${video.readyState} stall with ${ahead.toFixed(1)}s buffered — nudging currentTime ${cur.toFixed(2)}s -> ${nudged}s`);
-              try { video.currentTime = nudged; } catch (e) {}
-            }
-          }
-        }, 2500);
         video.play().catch(() => {
           if (myAttempt !== streamAttemptId || mySession !== playbackSessionId) return;
           if (partyRoom && !partyIsHost && partyLastState && !partyLastState.paused && !partyLastState.loading) {
@@ -11510,9 +11527,11 @@ async function playSpecificStream(stream, statusMsg, allowAutoFailover, streamOp
           ? "This video's format isn't supported here. Try another stream or External Player."
           : err?.code === "QUOTA_EXCEEDED"
             ? "This file is too large to play in-app. Try a smaller stream or External Player."
-            : (err?.code === "SAFE_MODE_PROBE_BLOCKED" || err?.code === "SAFE_MODE_CORS_BLOCKED")
-              ? "This stream is blocked while Safe Mode is On. Try another stream or External Player."
-              : "This stream couldn't play here. Try another stream or External Player.";
+            : (err?.code === "TRUNCATED_STREAM" || err?.code === "SHORT_READ_CLIP")
+              ? "This source file is incomplete or still caching. Try another stream."
+              : (err?.code === "SAFE_MODE_PROBE_BLOCKED" || err?.code === "SAFE_MODE_CORS_BLOCKED")
+                ? "This stream is blocked while Safe Mode is On. Try another stream or External Player."
+                : "This stream couldn't play here. Try another stream or External Player.";
       }
       return;
     }
@@ -13001,7 +13020,6 @@ function checkPartyDurationMismatch() {
 function revealPlayingVideo() {
   if (playContext?.sessionId && playContext.sessionId !== playbackSessionId) return;
   clearWatchdogs();
-  clearTimeout(mkvNudgeTimer);
   if (resumeSeconds > 0 && video.currentTime < 2 && !playContext?.isLive) {
     pendingResumeSeconds = resumeSeconds;
     video.currentTime = resumeSeconds;

@@ -1637,7 +1637,7 @@ video {
   -webkit-backdrop-filter: blur(14px);
 }
 
-/* Centered Clean Loader */
+/* Centered Branded Title-Logo Loader */
 .player-loader {
   position: absolute;
   inset: 0;
@@ -1647,14 +1647,53 @@ video {
   align-items: center;
   justify-content: center;
   gap: 14px;
-  padding: 0 24px;
+  padding: 0 28px;
   text-align: center;
   pointer-events: none;
+  background: radial-gradient(circle at center, rgba(11, 12, 22, 0.42) 0%, rgba(11, 12, 22, 0.88) 100%);
+  -webkit-backdrop-filter: blur(18px) saturate(1.15);
+  backdrop-filter: blur(18px) saturate(1.15);
+  opacity: 1;
+  visibility: visible;
+  transition: opacity 0.28s ease, visibility 0.28s ease;
 }
-.spinner { width: 44px; height: 44px; border: 3.5px solid rgba(255, 255, 255, 0.22); border-top-color: #fff; border-radius: 50%; animation: spin 0.85s linear infinite; }
 @keyframes spin { to { transform: rotate(360deg); } }
+@keyframes vantaLogoPulse {
+  0%, 100% { opacity: 0.56; transform: scale(0.985); }
+  50% { opacity: 1; transform: scale(1.015); }
+}
+.loader-logo {
+  width: auto;
+  max-width: min(72vw, 380px);
+  max-height: 24vh;
+  object-fit: contain;
+  margin-bottom: 4px;
+  filter: drop-shadow(0 8px 24px rgba(0, 0, 0, 0.68));
+  animation: vantaLogoPulse 2.2s ease-in-out infinite;
+  will-change: transform, opacity;
+}
+.loader-title-fallback {
+  max-width: min(82vw, 460px);
+  margin-bottom: 2px;
+  font-size: clamp(1.35rem, 4.5vmin, 2.2rem);
+  font-weight: 800;
+  letter-spacing: -0.02em;
+  line-height: 1.18;
+  color: #fff;
+  text-shadow: 0 4px 20px rgba(0, 0, 0, 0.78);
+  animation: vantaLogoPulse 2.2s ease-in-out infinite;
+  will-change: transform, opacity;
+}
 .loader-status { font-size: 0.86rem; font-weight: 500; color: rgba(255, 255, 255, 0.88); text-shadow: 0 1px 6px rgba(0,0,0,0.8); }
-.player-overlay.is-playing .player-loader { display: none; }
+.player-overlay.is-playing .player-loader {
+  opacity: 0;
+  visibility: hidden;
+  pointer-events: none;
+}
+.player-overlay.is-playing .loader-logo,
+.player-overlay.is-playing .loader-title-fallback {
+  animation: none;
+}
 
 /* Unified Custom HUD */
 .player-hud {
@@ -2996,7 +3035,9 @@ body.vanta-player-force-land #friendActionBanner {
   .tab-entering,
   .startup-profile-card,
   .startup-pin-wrap,
-  .nav-item.active svg {
+  .nav-item.active svg,
+  .loader-logo,
+  .loader-title-fallback {
     animation: none !important;
   }
   .ios-group-body,
