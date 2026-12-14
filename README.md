@@ -54,7 +54,57 @@ Vanta is a static web app with no build step required.
 
 ### Optional Configuration
 * **Debrid Safe Mode (On by default):** Keeps all media fetches strictly on your device's IP—recommended for single-IP debrid services like Real-Debrid and AllDebrid.
-* **CORS Proxy URL:** Optional Cloudflare Worker URL (auto-normalized to `/?url=`) used as a fallback for add-ons or subtitles that do not send CORS headers.
+** **CORS Proxy URL:** Optional Cloudflare Worker URL (auto-normalized to `/?url=`) used as a fallback for streams, add-ons, or subtitles that do not send CORS headers. *(Note: Routing traffic through a Cloudflare Worker may trigger IP-restriction warnings on debrid providers with strict single-IP rules.)*
+
+  To set one up for free, sign in at [cloudflare.com](https://cloudflare.com) → **Workers & Pages** → **Create Application** → **Start with Hello World!** → **Deploy** → **Edit Code**, then replace your Worker code with the following and deploy again:
+
+  ```javascript
+  export default {
+    async fetch(request) {
+      const corsHeaders = {
+        "Access-Control-Allow-Origin": "*",
+        "Access-Control-Allow-Methods": "GET, HEAD, OPTIONS",
+        "Access-Control-Allow-Headers": "Range, Content-Type, Accept",
+        "Access-Control-Expose-Headers": "Content-Length, Content-Range, Accept-Ranges, Content-Type"
+      };
+
+      if (request.method === "OPTIONS") {
+        return new Response(null, { status: 204, headers: corsHeaders });
+      }
+
+      const target = new URL(request.url).searchParams.get("url");
+      if (!target || !/^https?:\/\//i.test(target)) {
+        return new Response("Missing ?url= parameter", { status: 400, headers: corsHeaders });
+      }
+
+      const fwdHeaders = new Headers();
+      for (const h of ["range", "accept", "accept-language"]) {
+        const val = request.headers.get(h);
+        if (val) fwdHeaders.set(h, val);
+      }
+
+      const upstream = await fetch(target, {
+        method: request.method === "HEAD" ? "HEAD" : "GET",
+        headers: fwdHeaders,
+        redirect: "follow"
+      });
+
+      const respHeaders = new Headers(upstream.headers);
+      for (const [k, v] of Object.entries(corsHeaders)) {
+        respHeaders.set(k, v);
+      }
+
+      return new Response(request.method === "HEAD" ? null : upstream.body, {
+        status: upstream.status,
+        statusText: upstream.statusText,
+        headers: respHeaders
+      });
+    }
+  };
+  ```
+
+  Copy your deployed Worker URL into Vanta's Settings and turn off **Safe Mode**.
+  
 * **TMDb API Key:** Optional key under Settings to fetch US content ratings on detail pages.
 
 ---
