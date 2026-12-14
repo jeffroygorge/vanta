@@ -7,7 +7,7 @@ if (typeof Promise.withResolvers !== "function") {
   };
 }
 
-const APP_VERSION = "v0.4.35";
+const APP_VERSION = "v0.4.36";
 
 // --- Persistent Crash Log Ring Buffer (survives iOS Jetsam reloads) ---
 const CRASH_LOG_KEY = "vanta_crash_log";
@@ -1373,6 +1373,50 @@ function parseSizeFromText(text) {
 
 function isDebridSafeMode() {
   return (localStorage.getItem("vanta_debrid_safe") || "on") === "on";
+}
+
+const safeModeCorsBlockedHosts = new Set();
+
+function getStreamHostname(urlOrHost) {
+  const raw = String(urlOrHost || "").trim();
+  if (!raw) return "";
+  try {
+    if (/^https?:\/\//i.test(raw)) return new URL(raw).hostname.toLowerCase();
+  } catch (e) {}
+  return raw.replace(/^https?:\/\//i, "").split(/[/?#]/)[0].toLowerCase();
+}
+
+function markSafeModeCorsBlockedHost(urlOrHost) {
+  const h = getStreamHostname(urlOrHost);
+  if (h) safeModeCorsBlockedHosts.add(h);
+  return h;
+}
+
+function isSafeModeCorsBlockedHost(url) {
+  if (!safeModeCorsBlockedHosts.size) return false;
+  const h = getStreamHostname(url);
+  return Boolean(h && safeModeCorsBlockedHosts.has(h));
+}
+
+function isAutoPlayMkvEligible(stream) {
+  if (!stream?._isConfirmedMkv) return true;
+  if (!isMkvWasmSupported()) return false;
+  if (isDebridSafeMode() && isSafeModeCorsBlockedHost(stream.url)) return false;
+  return true;
+}
+
+function pruneSafeModeCorsBlockedMkvs(blockedHost) {
+  if (!blockedHost || !Array.isArray(autoPlayStreams) || streamIdx + 1 >= autoPlayStreams.length) return 0;
+  const keepEnd = Math.max(0, streamIdx + 1);
+  const head = autoPlayStreams.slice(0, keepEnd);
+  const tail = autoPlayStreams.slice(keepEnd);
+  const filteredTail = tail.filter(s => !(s?._isConfirmedMkv && getStreamHostname(s.url) === blockedHost));
+  const removed = tail.length - filteredTail.length;
+  if (removed > 0) {
+    autoPlayStreams = [...head, ...filteredTail];
+    updateNextStreamButtonUI();
+  }
+  return removed;
 }
 
 function isPreferMp4Enabled() {
@@ -7254,9 +7298,10 @@ function rankStreams(streams, isLive = false, preferredSig = null, mediaType = "
       // Within the same resolution tier, lightly prefer native MP4/HLS over MKV for faster startup,
       // or strongly prioritize Safari/AirPlay-safe MP4/HLS when Prefer MP4 (AirPlay) is enabled.
       const mkvOk = isMkvWasmSupported();
+      const isSafeModeCorsBlockedMkv = Boolean(isConfirmedMkv && isDebridSafeMode() && isSafeModeCorsBlockedHost(s.url));
       const hasDvForMp4Check = /\bdv\b|\bdovi\b|dolby[\s.-]?vision/i.test(text);
       const isSafariSafeMp4 = isMp4 && !isConfirmedMkv && !hasDvForMp4Check && !/\bhev1\b/i.test(text);
-      const nonEngInspectMkv = prefLang !== "any" && prefLang !== "eng" && !matchesPrefLang && mkvOk;
+      const nonEngInspectMkv = prefLang !== "any" && prefLang !== "eng" && !matchesPrefLang && mkvOk && !isSafeModeCorsBlockedMkv;
       if (preferMp4) {
         if (isSafariSafeMp4 && !isWrongForeignLang) score += 280;
         else if (isHls && !isWrongForeignLang) score += 240;
@@ -7270,6 +7315,7 @@ function rankStreams(streams, isLive = false, preferredSig = null, mediaType = "
         }
         if (isConfirmedMkv && !mkvOk) score -= 260;
       }
+      if (isSafeModeCorsBlockedMkv) score -= 550;
 
       // Favor file sizes according to Stream Size preference (Balanced / Data Saver / Max Quality)
       const estSizeBytes = s.behaviorHints?.videoSize || (() => {
@@ -11051,7 +11097,7 @@ async function startPlayback(item, type, videoId, title, startAtSec, backdropUrl
     allFoundStreams = updatedList;
     const freshQueue = isLive
       ? updatedList
-      : updatedList.filter(s => !s._isUncached && (!s._isConfirmedMkv || isMkvWasmSupported()));
+      : updatedList.filter(s => !s._isUncached && isAutoPlayMkvEligible(s));
     // Keep already-tried / current streams at [0..streamIdx], and re-rank remaining unplayed candidates to match allFoundStreams
     const keepEnd = Math.min(autoPlayStreams.length, Math.max(0, streamIdx + 1));
     const head = autoPlayStreams.slice(0, keepEnd);
@@ -11089,7 +11135,12 @@ async function startPlayback(item, type, videoId, title, startAtSec, backdropUrl
     !allFoundStreams[0]._isUncached &&
     (allFoundStreams[0]._container === "MP4" || allFoundStreams[0]._container === "HLS")
   );
-  if (cachedStream && !skipCachedMkvForAirplay && !skipCachedForLangChange) {
+  const skipCachedCorsBlockedMkv = Boolean(
+    isDebridSafeMode() &&
+    cachedStream?._isConfirmedMkv &&
+    isSafeModeCorsBlockedHost(cachedStream.url)
+  );
+  if (cachedStream && !skipCachedMkvForAirplay && !skipCachedForLangChange && !skipCachedCorsBlockedMkv) {
     const matchIdx = findCachedStreamMatchIndex(allFoundStreams, cachedStream);
     if (matchIdx > 0) {
       const [matched] = allFoundStreams.splice(matchIdx, 1);
@@ -11103,10 +11154,10 @@ async function startPlayback(item, type, videoId, title, startAtSec, backdropUrl
     return;
   }
 
-  // Exclude uncached torrents, and allow MKVs when libav-wasm is supported (MP4s still rank first)
+  // Exclude uncached torrents and known Safe Mode CORS-blocked MKVs; allow MKVs when MSE/MMS is supported
   autoPlayStreams = isLive
     ? allFoundStreams.slice()
-    : allFoundStreams.filter(s => !s._isUncached && (!s._isConfirmedMkv || isMkvWasmSupported()));
+    : allFoundStreams.filter(s => !s._isUncached && isAutoPlayMkvEligible(s));
 
   if (!isLive) {
     const firstForSubs = autoPlayStreams[0] || allFoundStreams[0];
@@ -11115,10 +11166,13 @@ async function startPlayback(item, type, videoId, title, startAtSec, backdropUrl
 
   if (!autoPlayStreams.length) {
     currentPlayingStream = allFoundStreams[0];
+    const onlySafeModeBlockedMkv = isDebridSafeMode() && allFoundStreams.some(s => !s._isUncached && s._isConfirmedMkv && isSafeModeCorsBlockedHost(s.url));
     const hasOnlyUncached = allFoundStreams.every(s => s._isUncached || s._isConfirmedMkv);
-    loaderStatus.textContent = hasOnlyUncached
-      ? "No ready streams found. Tap Menu → Show Streams or Open in External Player."
-      : "Only MKV streams available. Tap Menu → Open in External Player.";
+    loaderStatus.textContent = onlySafeModeBlockedMkv
+      ? "MKV streams on this host are blocked while Safe Mode is On. Turn off Safe Mode, pick another stream, or use External Player."
+      : hasOnlyUncached
+        ? "No ready streams found. Tap Menu → Show Streams or Open in External Player."
+        : "Only MKV streams available. Tap Menu → Open in External Player.";
     return;
   }
 
@@ -11131,16 +11185,17 @@ function loadStreamFromQueue(idx) {
   clearTimeout(videoCheckTimer);
   playerOverlay.classList.remove("is-playing", "hud-hidden");
 
-  // Skip duplicate files (identical byte size) that already failed LANGUAGE_MISMATCH in this session
-  if (!sessionIgnoreLangPref && langMismatchRejectedSizes.size > 0) {
-    while (idx < autoPlayStreams.length) {
-      const candSize = Number(autoPlayStreams[idx]?._sizeBytes || autoPlayStreams[idx]?.behaviorHints?.videoSize || 0);
-      if (candSize > 0 && langMismatchRejectedSizes.has(candSize)) {
-        idx++;
-        streamIdx = idx;
-      } else {
-        break;
-      }
+  // Skip duplicate files that failed LANGUAGE_MISMATCH and MKVs on hosts already flagged CORS-blocked in Safe Mode
+  while (idx < autoPlayStreams.length) {
+    const cand = autoPlayStreams[idx];
+    const candSize = Number(cand?._sizeBytes || cand?.behaviorHints?.videoSize || 0);
+    const skipLangDup = !sessionIgnoreLangPref && langMismatchRejectedSizes.size > 0 && candSize > 0 && langMismatchRejectedSizes.has(candSize);
+    const skipSafeCors = !playContext?.isLive && isDebridSafeMode() && cand?._isConfirmedMkv && isSafeModeCorsBlockedHost(cand.url);
+    if (skipLangDup || skipSafeCors) {
+      idx++;
+      streamIdx = idx;
+    } else {
+      break;
     }
   }
 
@@ -11418,6 +11473,16 @@ async function playSpecificStream(stream, statusMsg, allowAutoFailover, streamOp
       await destroyMkvPlayer();
       if (myAttempt !== streamAttemptId || mySession !== playbackSessionId) return;
       const reason = err?.code || err?.message || "unknown";
+      if (isDebridSafeMode() && (err?.code === "SAFE_MODE_CORS_BLOCKED" || err?.code === "SAFE_MODE_PROBE_BLOCKED")) {
+        const blockedHost = markSafeModeCorsBlockedHost(stream.url);
+        if (err?.blockedHost) markSafeModeCorsBlockedHost(err.blockedHost);
+        if (allowAutoFailover && blockedHost) {
+          const pruned = pruneSafeModeCorsBlockedMkvs(blockedHost);
+          if (pruned > 0) {
+            console.log(`[Vanta] Safe Mode CORS-blocked host ${blockedHost} — skipped ${pruned} remaining MKV${pruned === 1 ? "" : "s"}`);
+          }
+        }
+      }
       if (allowAutoFailover) {
         if (err?.code === "LANGUAGE_MISMATCH") {
           const rejLen = Number(err?.contentLength || 0);
