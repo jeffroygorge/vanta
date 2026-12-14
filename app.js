@@ -7,7 +7,7 @@ if (typeof Promise.withResolvers !== "function") {
   };
 }
 
-const APP_VERSION = "v0.4.37";
+const APP_VERSION = "v0.4.38";
 
 // --- Persistent Crash Log Ring Buffer (survives iOS Jetsam reloads) ---
 const CRASH_LOG_KEY = "vanta_crash_log";
@@ -788,6 +788,14 @@ async function handleMkvSeekCrash(isOffline, offlineRecord = null) {
 const video = document.getElementById("videoEl");
 const playerOverlay = document.getElementById("playerOverlay");
 const loaderStatus = document.getElementById("loaderStatus");
+function setLoaderStatus(msg = "") {
+  if (!loaderStatus) return;
+  const text = String(msg || "").trim();
+  const suppress = !text || /^loading\.{0,3}$/i.test(text);
+  loaderStatus.textContent = suppress ? "" : text;
+  loaderStatus.classList.toggle("hidden", suppress);
+}
+setLoaderStatus("");
 const subtitleOverlayEl = document.getElementById("subtitleOverlay");
 const subtitleTextEl = document.getElementById("subtitleText");
 const scrubSliderEl = document.getElementById("scrubSlider");
@@ -10024,7 +10032,7 @@ async function playOfflineDownload(record, opts = {}) {
   await destroyMkvPlayer();
   if (isOfflineMkv) {
     playerOverlay.classList.remove("is-playing");
-    loaderStatus.textContent = "Loading...";
+    setLoaderStatus("Loading...");
     const loadCtrl = new AbortController();
     mkvLoadAbortController = loadCtrl;
     try {
@@ -10039,7 +10047,7 @@ async function playOfflineDownload(record, opts = {}) {
         onChapters: ({ segments }) => {
           if (mySession === playbackSessionId && myAttempt === streamAttemptId) applyMkvSkipSegments(segments);
         },
-        onStatus: msg => { if (mySession === playbackSessionId && myAttempt === streamAttemptId) loaderStatus.textContent = msg; },
+        onStatus: msg => { if (mySession === playbackSessionId && myAttempt === streamAttemptId) setLoaderStatus(msg); },
         onError: err => {
           if (mySession !== playbackSessionId || myAttempt !== streamAttemptId) return;
           if (err?.code === "WASM_SEEK_CRASH") { handleMkvSeekCrash(true, record); return; }
@@ -10053,7 +10061,7 @@ async function playOfflineDownload(record, opts = {}) {
       if (mkvLoadAbortController === loadCtrl) mkvLoadAbortController = null;
       if (mkvStartAt > 2) resumeSeconds = 0;
       activeMkvPlayer = player;
-      loaderStatus.textContent = "Loading...";
+      setLoaderStatus("Loading...");
       video.play().catch(() => {
         if (video.readyState >= 2) {
           playerOverlay.classList.add("is-playing");
@@ -11045,7 +11053,7 @@ async function startPlayback(item, type, videoId, title, startAtSec, backdropUrl
   updateNextStreamButtonUI();
   updatePlayerHudMeta(false);
   document.getElementById("loaderActionBtn")?.classList.add("hidden");
-  loaderStatus.textContent = "Loading...";
+  setLoaderStatus("Loading...");
   applyAspectMode(0);
 
   streamAttemptId++;
@@ -11077,7 +11085,7 @@ async function startPlayback(item, type, videoId, title, startAtSec, backdropUrl
     : null;
 
   if (!getEffectiveStreamAddons(isLive, preferredSource).length) {
-    loaderStatus.textContent = "Sign in to Stremio or add a custom stream add-on to play.";
+    setLoaderStatus("Sign in to Stremio or add a custom stream add-on to play.");
     document.getElementById("loaderActionBtn")?.classList.remove("hidden");
     return;
   }
@@ -11189,7 +11197,7 @@ async function startPlayback(item, type, videoId, title, startAtSec, backdropUrl
 
   if (!allFoundStreams.length) {
     if (!isLive) fetchSubtitles(type, videoId, mySession);
-    loaderStatus.textContent = "No streams found.";
+    setLoaderStatus("No streams found.");
     return;
   }
 
@@ -11207,11 +11215,11 @@ async function startPlayback(item, type, videoId, title, startAtSec, backdropUrl
     currentPlayingStream = allFoundStreams[0];
     const onlySafeModeBlockedMkv = isDebridSafeMode() && allFoundStreams.some(s => !s._isUncached && s._isConfirmedMkv && isSafeModeCorsBlockedHost(s.url));
     const hasOnlyUncached = allFoundStreams.every(s => s._isUncached || s._isConfirmedMkv);
-    loaderStatus.textContent = onlySafeModeBlockedMkv
+    setLoaderStatus(onlySafeModeBlockedMkv
       ? "MKV streams on this host are blocked while Safe Mode is On. Turn off Safe Mode, pick another stream, or use External Player."
       : hasOnlyUncached
         ? "No ready streams found. Tap Menu → Show Streams or Open in External Player."
-        : "Only MKV streams available. Tap Menu → Open in External Player.";
+        : "Only MKV streams available. Tap Menu → Open in External Player.");
     return;
   }
 
@@ -11252,9 +11260,9 @@ function loadStreamFromQueue(idx) {
       return;
     }
     currentPlayingStream = allFoundStreams[0] || null;
-    loaderStatus.textContent = streamQueueHadTimeout
+    setLoaderStatus(streamQueueHadTimeout
       ? "Stream timed out on a slow connection. Try again or tap Menu → Show Streams."
-      : "No playable streams found. Tap Menu → Show Streams or Open in External Player.";
+      : "No playable streams found. Tap Menu → Show Streams or Open in External Player.");
     return;
   }
 
@@ -11290,7 +11298,7 @@ async function playSpecificStream(stream, statusMsg, allowAutoFailover, streamOp
   updatePlayerHudMeta(Boolean(stream._isConfirmedMkv && isMkvWasmSupported()));
   resetPlayerScrubberUI();
   playerOverlay.classList.remove("is-playing", "hud-hidden");
-  loaderStatus.textContent = statusMsg || "Loading...";
+  setLoaderStatus(statusMsg || "Loading...");
 
   if (!currentStreamSizeText && !playContext?.isLive) {
     mediaFetch(stream.url, { method: "HEAD" }).then(r => {
@@ -11322,7 +11330,7 @@ async function playSpecificStream(stream, statusMsg, allowAutoFailover, streamOp
         watchdogNoticeTimer = setTimeout(() => {
           if (myAttempt !== streamAttemptId || mySession !== playbackSessionId) return;
           if (video.readyState < 2 && !playerOverlay.classList.contains("is-playing")) {
-            loaderStatus.textContent = "Taking longer than usual… still trying";
+            setLoaderStatus("Taking longer than usual… still trying");
           }
         }, MANUAL_SOFT_NOTICE_MS);
       }
@@ -11334,11 +11342,11 @@ async function playSpecificStream(stream, statusMsg, allowAutoFailover, streamOp
           try { loadCtrl.abort(); } catch (e) {}
           if (allowAutoFailover) {
             console.warn(`[Vanta] MKV ${phase} timed out after ${timeoutMs}ms — trying next stream`);
-            loaderStatus.textContent = "Loading...";
+            setLoaderStatus("Loading...");
             tryNextStream();
           } else {
             console.warn(`[Vanta] MKV manual ${phase} timed out after ${timeoutMs}ms`);
-            loaderStatus.textContent = "Stream timed out. Try another stream or External Player.";
+            setLoaderStatus("Stream timed out. Try another stream or External Player.");
           }
         }
       }, timeoutMs);
@@ -11375,7 +11383,7 @@ async function playSpecificStream(stream, statusMsg, allowAutoFailover, streamOp
             allowAutoUpgrade: true
           });
         },
-        onStatus: msg => { if (myAttempt === streamAttemptId && mySession === playbackSessionId) loaderStatus.textContent = msg; },
+        onStatus: msg => { if (myAttempt === streamAttemptId && mySession === playbackSessionId) setLoaderStatus(msg); },
         onError: err => {
           if (myAttempt !== streamAttemptId || mySession !== playbackSessionId) return;
           if (err?.code === "WASM_SEEK_CRASH") { handleMkvSeekCrash(false); return; }
@@ -11399,7 +11407,7 @@ async function playSpecificStream(stream, statusMsg, allowAutoFailover, streamOp
         console.warn(`[Vanta] Skipping short MKV sample/trailer clip (dur=${Math.round(mkvDur)}s vs resume=${Math.round(mkvStartAt)}s)`);
         try { await player.destroy(); } catch (e) {}
         if (myAttempt === streamAttemptId && mySession === playbackSessionId) {
-          loaderStatus.textContent = "Loading...";
+          setLoaderStatus("Loading...");
           tryNextStream();
         }
         return;
@@ -11410,13 +11418,13 @@ async function playSpecificStream(stream, statusMsg, allowAutoFailover, streamOp
       }
       activeMkvPlayer = player;
       detectForeignAudioAndMaybeAutoSubs();
-      loaderStatus.textContent = "Loading...";
+      setLoaderStatus("Loading...");
       const postTimeoutMs = allowAutoFailover ? (playContext?.isLive ? LIVE_FAILOVER_MS : FAILOVER_MS) : MANUAL_HARD_TIMEOUT_MS;
       if (!allowAutoFailover) {
         watchdogNoticeTimer = setTimeout(() => {
           if (myAttempt !== streamAttemptId || mySession !== playbackSessionId) return;
           if (video.readyState < 2 && !playerOverlay.classList.contains("is-playing")) {
-            loaderStatus.textContent = "Taking longer than usual… still trying";
+            setLoaderStatus("Taking longer than usual… still trying");
           }
         }, MANUAL_SOFT_NOTICE_MS);
       }
@@ -11427,11 +11435,11 @@ async function playSpecificStream(stream, statusMsg, allowAutoFailover, streamOp
           streamQueueHadTimeout = true;
           if (allowAutoFailover) {
             console.warn("[Vanta] MKV stalled at readyState=" + video.readyState + " — trying next stream");
-            loaderStatus.textContent = "Loading...";
+            setLoaderStatus("Loading...");
             tryNextStream();
           } else {
             console.warn("[Vanta] MKV manual stream stalled at readyState=" + video.readyState);
-            loaderStatus.textContent = "Stream timed out. Try another stream or External Player.";
+            setLoaderStatus("Stream timed out. Try another stream or External Player.");
           }
         }
       }, postTimeoutMs);
@@ -11520,10 +11528,10 @@ async function playSpecificStream(stream, statusMsg, allowAutoFailover, streamOp
             return;
           }
         }
-        loaderStatus.textContent = "Loading...";
+        setLoaderStatus("Loading...");
         tryNextStream();
       } else {
-        loaderStatus.textContent = err?.code === "UNSUPPORTED_CODEC"
+        setLoaderStatus(err?.code === "UNSUPPORTED_CODEC"
           ? "This video's format isn't supported here. Try another stream or External Player."
           : err?.code === "QUOTA_EXCEEDED"
             ? "This file is too large to play in-app. Try a smaller stream or External Player."
@@ -11531,7 +11539,7 @@ async function playSpecificStream(stream, statusMsg, allowAutoFailover, streamOp
               ? "This source file is incomplete or still caching. Try another stream."
               : (err?.code === "SAFE_MODE_PROBE_BLOCKED" || err?.code === "SAFE_MODE_CORS_BLOCKED")
                 ? "This stream is blocked while Safe Mode is On. Try another stream or External Player."
-                : "This stream couldn't play here. Try another stream or External Player.";
+                : "This stream couldn't play here. Try another stream or External Player.");
       }
       return;
     }
@@ -11569,14 +11577,14 @@ async function playSpecificStream(stream, statusMsg, allowAutoFailover, streamOp
       clearWatchdogs();
       streamQueueHadTimeout = true;
       console.warn("[Vanta] Stream timed out after", timeoutMs, "ms:", stream._container, stream._resText, stream._addon);
-      loaderStatus.textContent = "Loading...";
+      setLoaderStatus("Loading...");
       tryNextStream();
     }, timeoutMs);
   } else {
     watchdogNoticeTimer = setTimeout(() => {
       if (myAttempt !== streamAttemptId || mySession !== playbackSessionId) return;
       if (video.readyState < 2 && !playerOverlay.classList.contains("is-playing")) {
-        loaderStatus.textContent = "Taking longer than usual… still trying";
+        setLoaderStatus("Taking longer than usual… still trying");
       }
     }, MANUAL_SOFT_NOTICE_MS);
     watchdog = setTimeout(() => {
@@ -11588,7 +11596,7 @@ async function playSpecificStream(stream, statusMsg, allowAutoFailover, streamOp
         video.pause();
         video.removeAttribute("src");
         video.load();
-        loaderStatus.textContent = "Stream timed out. Try another stream or External Player.";
+        setLoaderStatus("Stream timed out. Try another stream or External Player.");
       }
     }, MANUAL_HARD_TIMEOUT_MS);
   }
@@ -12968,14 +12976,6 @@ video.addEventListener("loadedmetadata", () => {
       if (video.textTracks[i] !== activeEmbeddedTrack) video.textTracks[i].mode = "disabled";
     }
   }
-  if (!activeMkvPlayer && !playContext?.isLive && keepPausedOnSwitch) {
-    if (resumeSeconds > 0 && video.currentTime < 2) {
-      video.currentTime = resumeSeconds;
-      resumeSeconds = 0;
-    } else if (video.readyState < 2 && video.currentTime === 0) {
-      video.currentTime = 0.01;
-    }
-  }
   if (!activeMkvPlayer && !playContext?.isLive && !playContext?.isOffline) {
     const nativeAudioRes = autoSelectNativeAudioTrack();
     if (nativeAudioRes.mismatch && !manualStreamMode && !currentStreamIgnoreLang && getPreferredAudioLang() !== "any") {
@@ -12984,7 +12984,7 @@ video.addEventListener("loadedmetadata", () => {
       if (langMismatchAttempts < MAX_LANG_MISMATCH_ATTEMPTS && (streamIdx + 1) < autoPlayStreams.length) {
         clearWatchdogs();
         video.pause();
-        loaderStatus.textContent = "Loading...";
+        setLoaderStatus("Loading...");
         tryNextStream();
         return;
       } else if (langMismatchCandidate) {
@@ -12993,14 +12993,25 @@ video.addEventListener("loadedmetadata", () => {
       }
     }
   }
-  if (activeMkvPlayer || manualStreamMode || playContext?.isOffline || playContext?.isLive) return;
-  const expectedMinDur = Math.max(MIN_VALID_DURATION_SEC, (resumeSeconds > 300 ? Math.min(600, resumeSeconds * 0.5) : 0));
-  if (Number.isFinite(video.duration) && video.duration > 0 && video.duration < expectedMinDur) {
-    console.warn(`[Vanta] Skipping short native sample/trailer clip (dur=${Math.round(video.duration)}s vs expected>=${Math.round(expectedMinDur)}s)`);
-    clearWatchdogs();
-    video.pause();
-    loaderStatus.textContent = "Loading...";
-    tryNextStream();
+  if (!activeMkvPlayer && !manualStreamMode && !playContext?.isOffline && !playContext?.isLive) {
+    const expectedMinDur = Math.max(MIN_VALID_DURATION_SEC, (resumeSeconds > 300 ? Math.min(600, resumeSeconds * 0.5) : 0));
+    if (Number.isFinite(video.duration) && video.duration > 0 && video.duration < expectedMinDur) {
+      console.warn(`[Vanta] Skipping short native sample/trailer clip (dur=${Math.round(video.duration)}s vs expected>=${Math.round(expectedMinDur)}s)`);
+      clearWatchdogs();
+      video.pause();
+      setLoaderStatus("Loading...");
+      tryNextStream();
+      return;
+    }
+  }
+  if (!activeMkvPlayer && !playContext?.isLive) {
+    if (resumeSeconds > 0 && video.currentTime < 2) {
+      pendingResumeSeconds = resumeSeconds;
+      video.currentTime = resumeSeconds;
+      resumeSeconds = 0;
+    } else if (keepPausedOnSwitch && video.readyState < 2 && video.currentTime === 0) {
+      video.currentTime = 0.01;
+    }
   }
 });
 
@@ -13019,12 +13030,17 @@ function checkPartyDurationMismatch() {
 
 function revealPlayingVideo() {
   if (playContext?.sessionId && playContext.sessionId !== playbackSessionId) return;
-  clearWatchdogs();
   if (resumeSeconds > 0 && video.currentTime < 2 && !playContext?.isLive) {
     pendingResumeSeconds = resumeSeconds;
     video.currentTime = resumeSeconds;
     resumeSeconds = 0;
-  } else if (video.currentTime > 2) {
+    return;
+  }
+  if (!activeMkvPlayer && !playContext?.isLive && (video.seeking || (pendingResumeSeconds > 2 && video.currentTime < 2))) {
+    return;
+  }
+  clearWatchdogs();
+  if (video.currentTime > 2) {
     pendingResumeSeconds = 0;
   }
   if (partyRoom && !partyIsHost && partyLastState && !partyLastState.loading && !partyLastState.paused) {
@@ -13085,14 +13101,14 @@ video.addEventListener("playing", () => {
         return;
       }
       video.pause();
-      loaderStatus.textContent = "Loading...";
+      setLoaderStatus("Loading...");
       tryNextStream();
     }
   }, 4000);
 });
 
 video.addEventListener("play", () => { keepPausedOnSwitch = false; cancelAutoNext(); updatePlayPauseIcon(); updateMediaSessionPosition(); scheduleHudHide(); startSubtitleRaf(); });
-video.addEventListener("seeked", () => { seekGuardUntil = 0; syncHudScrubberNow(); updateSubtitleOverlay(); });
+video.addEventListener("seeked", () => { seekGuardUntil = 0; syncHudScrubberNow(); updateSubtitleOverlay(); if (!playerOverlay.classList.contains("is-playing") && video.readyState >= 2) revealPlayingVideo(); });
 video.addEventListener("pause", () => {
   stopSubtitleRaf();
   updatePlayPauseIcon();
@@ -13187,9 +13203,9 @@ video.addEventListener("error", () => {
       body.appendChild(closeBtn);
       return;
     }
-    loaderStatus.textContent = errCode === 3
+    setLoaderStatus(errCode === 3
       ? "This offline video couldn't be played here (unsupported video format)."
-      : `Could not play this offline file (code ${errCode || "?"}).`;
+      : `Could not play this offline file (code ${errCode || "?"}).`);
     return;
   }
   if (!playContext?.isLive && !wasMkv && errCode === 4 && errSec === 0 && currentPlayingStream && currentPlayingStream._container === "STREAM" && !currentPlayingStream._retriedAsMkv && isMkvWasmSupported()) {
@@ -13213,10 +13229,10 @@ video.addEventListener("error", () => {
   }
   if (manualStreamMode) {
     playerOverlay.classList.remove("is-playing");
-    loaderStatus.textContent = "This stream couldn't play here. Try another stream or Open in External Player.";
+    setLoaderStatus("This stream couldn't play here. Try another stream or Open in External Player.");
     return;
   }
-  loaderStatus.textContent = "Loading...";
+  setLoaderStatus("Loading...");
   tryNextStream();
 });
 
