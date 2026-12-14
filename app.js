@@ -7,7 +7,7 @@ if (typeof Promise.withResolvers !== "function") {
   };
 }
 
-const APP_VERSION = "v0.4.38";
+const APP_VERSION = "v0.4.39";
 
 // --- Persistent Crash Log Ring Buffer (survives iOS Jetsam reloads) ---
 const CRASH_LOG_KEY = "vanta_crash_log";
@@ -505,13 +505,108 @@ let streamIdx = 0;
 let currentPlayingStream = null;
 let watchdog = null;
 let watchdogNoticeTimer = null;
+let pendingFrameRevealId = null;
+let pendingFrameRevealTimer = null;
+function cancelPendingFrameReveal() {
+  if (pendingFrameRevealId !== null && typeof video !== "undefined" && typeof video?.cancelVideoFrameCallback === "function") {
+    try { video.cancelVideoFrameCallback(pendingFrameRevealId); } catch (e) {}
+  }
+  pendingFrameRevealId = null;
+  if (pendingFrameRevealTimer) {
+    clearTimeout(pendingFrameRevealTimer);
+    pendingFrameRevealTimer = null;
+  }
+}
 function clearWatchdogs() {
   clearTimeout(watchdog);
   clearTimeout(watchdogNoticeTimer);
   watchdog = null;
   watchdogNoticeTimer = null;
+  cancelPendingFrameReveal();
 }
 let videoCheckTimer = null;
+let nativeStallTimer = null;
+let nativeStallLastT = -1;
+let nativeStallSince = 0;
+let nativeStallLastReconnectAt = 0;
+let nativeStallLastReconnectT = -1;
+let nativeStallToastShownAt = 0;
+
+function resetNativeStallState() {
+  nativeStallLastT = -1;
+  nativeStallSince = 0;
+}
+
+function stopNativeStallWatchdog() {
+  if (nativeStallTimer) {
+    clearInterval(nativeStallTimer);
+    nativeStallTimer = null;
+  }
+  resetNativeStallState();
+  nativeStallLastReconnectAt = 0;
+  nativeStallLastReconnectT = -1;
+  nativeStallToastShownAt = 0;
+}
+
+function startNativeStallWatchdog() {
+  stopNativeStallWatchdog();
+  nativeStallTimer = setInterval(() => {
+    if (!playContext || playContext.isOffline || activeMkvPlayer || !currentPlayingStream?.url) {
+      resetNativeStallState();
+      return;
+    }
+    if (!playerOverlay.classList.contains("is-playing") || video.paused || video.ended || isScrubbing || video.seeking || document.hidden || isAirPlaying) {
+      resetNativeStallState();
+      return;
+    }
+    const curT = video.currentTime || 0;
+    let ahead = 0;
+    if (video.buffered?.length) {
+      let cursor = curT;
+      for (let i = 0; i < video.buffered.length; i++) {
+        const bs = video.buffered.start(i);
+        const be = video.buffered.end(i);
+        if (be <= cursor) continue;
+        if (bs > cursor + 0.15) break;
+        ahead += be - Math.max(bs, cursor);
+        cursor = be;
+      }
+    }
+    if (nativeStallLastT < 0 || Math.abs(curT - nativeStallLastT) >= 0.15 || ahead > 0.5) {
+      nativeStallLastT = curT;
+      nativeStallSince = Date.now();
+      return;
+    }
+    const stalledMs = Date.now() - nativeStallSince;
+    if (stalledMs < 8500) return;
+
+    nativeStallSince = Date.now();
+    const now = Date.now();
+    const recentlyReconnected =
+      (now - nativeStallLastReconnectAt) < 30000 ||
+      (nativeStallLastReconnectT >= 0 && Math.abs(curT - nativeStallLastReconnectT) < 3.0 && (now - nativeStallLastReconnectAt) < 90000);
+
+    if (!recentlyReconnected) {
+      nativeStallLastReconnectAt = now;
+      nativeStallLastReconnectT = curT;
+      console.warn(`[Vanta] Native stream stalled for ${Math.round(stalledMs / 1000)}s at ${curT.toFixed(1)}s (rs=${video.readyState}, ahead=${ahead.toFixed(1)}s) — reconnecting...`);
+      if (!playContext.isLive && curT > 1) {
+        resumeSeconds = Number(curT.toFixed(2));
+        pendingResumeSeconds = resumeSeconds;
+      }
+      const reconUrl = currentPlayingStream.url;
+      video.pause();
+      clearVideoSourcesOnly(video);
+      video.src = reconUrl;
+      video.load();
+      video.play().catch(() => {});
+    } else if ((now - nativeStallToastShownAt) > 15000) {
+      nativeStallToastShownAt = now;
+      console.warn(`[Vanta] Native stream stalled again at ${curT.toFixed(1)}s after reconnect — prompting Next Stream`);
+      showToast("Stream stalled — tap Next Stream to switch", 4500);
+    }
+  }, 2000);
+}
 let hudTimer = null;
 let toastTimer = null;
 let isScrubbing = false;
@@ -669,6 +764,8 @@ let mkvEngineModule = null;
 let mkvLoadAbortController = null;
 let streamAttemptId = 0;
 let streamQueueHadTimeout = false;
+let sessionHadPlayableStream = false;
+let sessionPrunedSafeModeMkvs = false;
 
 function isMkvWasmSupported() {
   return Boolean(window.ManagedMediaSource || window.MediaSource);
@@ -5314,18 +5411,33 @@ async function runSearch(incrementalForMissing = false) {
 
   const norm = str => String(str || "").toLowerCase().replace(/[^a-z0-9]/g, "");
   const nq = norm(q);
+  const qTokens = q.toLowerCase().split(/[^a-z0-9]+/).filter(t => t.length >= 2);
   const scoreMetas = (arr, fallbackType, isCinemeta) => (arr || [])
     .filter(x => x && (x.id || x._id) && x.poster && /^https?:\/\//i.test(x.poster))
     .map((x, idx) => {
       const mid = x.id || x._id;
       const nx = norm(x.name);
-      let score = Math.max(0, 42 - idx * 3);
-      if (nx === nq) score += 35;
-      else if (nx.startsWith(nq)) score += 16;
+      const lx = String(x.name || "").toLowerCase();
+      let score = Math.max(0, 24 - idx * 2);
+      if (nq && nx === nq) {
+        score += 65;
+      } else if (nq && nx.startsWith(nq)) {
+        score += 38;
+      } else if (nq && nx.includes(nq)) {
+        score += 26;
+      } else if (qTokens.length) {
+        let matched = 0;
+        for (let ti = 0; ti < qTokens.length; ti++) {
+          if (lx.includes(qTokens[ti])) matched++;
+        }
+        if (matched === qTokens.length) score += 22;
+        else if (matched > 0) score += Math.round((matched / qTokens.length) * 14);
+        else score -= 35;
+      }
       const rating = parseFloat(x.imdbRating);
-      if (Number.isFinite(rating) && rating > 0) score += rating * 4;
-      if (x.releaseInfo) score += 4;
-      if (isCinemeta) score += 2;
+      if (Number.isFinite(rating) && rating > 0) score += rating * 3;
+      if (x.releaseInfo) score += 3;
+      if (isCinemeta) score += 10;
       return { ...x, id: mid, type: x.type || fallbackType, _searchScore: score };
     });
 
@@ -5358,27 +5470,45 @@ async function runSearch(incrementalForMissing = false) {
   };
   refreshStatus();
 
-  await Promise.all(targetGroups.map(async grp => {
-    const perTypeLists = await Promise.all(grp.catalogs.slice(0, 4).map(fetchOneCatalog));
-    if (myToken !== searchReqToken) return;
-    const seen = new Set();
-    const combined = [];
-    // Interleave results across types within the group (preserving each catalog's ranking)
-    const maxLen = perTypeLists.reduce((m, a) => Math.max(m, a.length), 0);
-    for (let i = 0; i < maxLen; i++) {
-      for (const arr of perTypeLists) {
-        const item = arr[i];
-        if (!item || seen.has(item.id)) continue;
-        seen.add(item.id);
-        combined.push(item);
+  const shouldHoldForCinemeta = !isSameQuery && searchCatalogFilter === "all" && targetGroups.some(g => g.isCinemeta);
+  let firstPaintAllowed = !shouldHoldForCinemeta;
+  const firstPaintTimer = shouldHoldForCinemeta
+    ? setTimeout(() => {
+        if (myToken !== searchReqToken || firstPaintAllowed) return;
+        firstPaintAllowed = true;
+        renderSearchGrid();
+      }, 700)
+    : null;
+
+  try {
+    await Promise.all(targetGroups.map(async grp => {
+      const perTypeLists = await Promise.all(grp.catalogs.slice(0, 4).map(fetchOneCatalog));
+      if (myToken !== searchReqToken) return;
+      const seen = new Set();
+      const combined = [];
+      // Interleave results across types within the group (preserving each catalog's ranking)
+      const maxLen = perTypeLists.reduce((m, a) => Math.max(m, a.length), 0);
+      for (let i = 0; i < maxLen; i++) {
+        for (const arr of perTypeLists) {
+          const item = arr[i];
+          if (!item || seen.has(item.id)) continue;
+          seen.add(item.id);
+          combined.push(item);
+        }
       }
-    }
-    searchFetchedByGroup.set(grp.key, { items: combined.slice(0, 48), status: "done" });
-    remaining--;
-    refreshSearchTypeOptions(true);
-    refreshStatus();
-    renderSearchGrid();
-  }));
+      searchFetchedByGroup.set(grp.key, { items: combined.slice(0, 48), status: "done" });
+      remaining--;
+      refreshSearchTypeOptions(true);
+      refreshStatus();
+      if (grp.isCinemeta || remaining === 0) {
+        firstPaintAllowed = true;
+        if (firstPaintTimer) clearTimeout(firstPaintTimer);
+      }
+      if (firstPaintAllowed) renderSearchGrid();
+    }));
+  } finally {
+    if (firstPaintTimer) clearTimeout(firstPaintTimer);
+  }
 }
 
 // --- Detail Page & Trailers ---
@@ -11005,6 +11135,8 @@ async function startPlayback(item, type, videoId, title, startAtSec, backdropUrl
   const mySession = ++playbackSessionId;
   playbackStarted = false;
   streamQueueHadTimeout = false;
+  sessionHadPlayableStream = false;
+  sessionPrunedSafeModeMkvs = false;
   video.playbackRate = 1;
   if (streamFetchAbortController) {
     try { streamFetchAbortController.abort(); } catch (e) {}
@@ -11238,6 +11370,7 @@ function loadStreamFromQueue(idx) {
     const candSize = Number(cand?._sizeBytes || cand?.behaviorHints?.videoSize || 0);
     const skipLangDup = !sessionIgnoreLangPref && langMismatchRejectedSizes.size > 0 && candSize > 0 && langMismatchRejectedSizes.has(candSize);
     const skipSafeCors = !playContext?.isLive && isDebridSafeMode() && cand?._isConfirmedMkv && isSafeModeCorsBlockedHost(cand.url);
+    if (skipSafeCors) sessionPrunedSafeModeMkvs = true;
     if (skipLangDup || skipSafeCors) {
       idx++;
       streamIdx = idx;
@@ -11262,7 +11395,13 @@ function loadStreamFromQueue(idx) {
     currentPlayingStream = allFoundStreams[0] || null;
     setLoaderStatus(streamQueueHadTimeout
       ? "Stream timed out on a slow connection. Try again or tap Menu → Show Streams."
-      : "No playable streams found. Tap Menu → Show Streams or Open in External Player.");
+      : sessionHadPlayableStream
+        ? (sessionPrunedSafeModeMkvs
+            ? "No more playable streams in queue (Safe Mode skipped CORS-blocked MKVs). Tap Menu → Show Streams or External Player."
+            : "No more playable streams in queue. Tap Menu → Show Streams or Open in External Player.")
+        : sessionPrunedSafeModeMkvs
+          ? "No playable streams left (Safe Mode skipped CORS-blocked MKVs). Tap Menu → Show Streams or External Player."
+          : "No playable streams found. Tap Menu → Show Streams or Open in External Player.");
     return;
   }
 
@@ -11284,6 +11423,7 @@ async function playSpecificStream(stream, statusMsg, allowAutoFailover, streamOp
   }
   hidePartySyncOverlay(false);
   clearWatchdogs();
+  stopNativeStallWatchdog();
   clearTimeout(videoCheckTimer);
   clearSubtitles();
   await destroyMkvPlayer();
@@ -11499,6 +11639,7 @@ async function playSpecificStream(stream, statusMsg, allowAutoFailover, streamOp
       if (myAttempt !== streamAttemptId || mySession !== playbackSessionId) return;
       const reason = err?.code || err?.message || "unknown";
       if (isDebridSafeMode() && (err?.code === "SAFE_MODE_CORS_BLOCKED" || err?.code === "SAFE_MODE_PROBE_BLOCKED")) {
+        sessionPrunedSafeModeMkvs = true;
         const blockedHost = markSafeModeCorsBlockedHost(stream.url);
         if (err?.blockedHost) markSafeModeCorsBlockedHost(err.blockedHost);
         if (allowAutoFailover && blockedHost) {
@@ -11551,6 +11692,7 @@ async function playSpecificStream(stream, statusMsg, allowAutoFailover, streamOp
   if (holdPausedNative) video.preload = "auto";
   video.src = stream.url;
   video.load();
+  if (!playContext?.isOffline) startNativeStallWatchdog();
 
   if (!playContext?.isLive && !playContext?.isOffline) {
     const baseExtras = buildStreamSubExtras(stream);
@@ -13036,29 +13178,57 @@ function revealPlayingVideo() {
     resumeSeconds = 0;
     return;
   }
-  if (!activeMkvPlayer && !playContext?.isLive && (video.seeking || (pendingResumeSeconds > 2 && video.currentTime < 2))) {
+  if (!playContext?.isLive && (video.seeking || (!activeMkvPlayer && pendingResumeSeconds > 2 && video.currentTime < 2))) {
     return;
   }
-  clearWatchdogs();
+  sessionHadPlayableStream = true;
+  clearTimeout(watchdog);
+  clearTimeout(watchdogNoticeTimer);
+  watchdog = null;
+  watchdogNoticeTimer = null;
   if (video.currentTime > 2) {
     pendingResumeSeconds = 0;
   }
   if (partyRoom && !partyIsHost && partyLastState && !partyLastState.loading && !partyLastState.paused) {
     hidePartySyncOverlay(true);
   }
-  if (!playerOverlay.classList.contains("is-playing")) {
-    playerOverlay.classList.add("is-playing");
-    updatePlayPauseIcon();
-    if (!activeMkvPlayer) detectForeignAudioAndMaybeAutoSubs();
-    syncHudScrubberNow();
-    if (video.paused) {
-      playerOverlay.classList.remove("hud-hidden");
-      clearTimeout(hudTimer);
-    } else {
-      scheduleHudHide();
+  const commitReveal = () => {
+    cancelPendingFrameReveal();
+    if (playContext?.sessionId && playContext.sessionId !== playbackSessionId) return;
+    if (!playerOverlay.classList.contains("is-playing")) {
+      playerOverlay.classList.add("is-playing");
+      updatePlayPauseIcon();
+      if (!activeMkvPlayer) detectForeignAudioAndMaybeAutoSubs();
+      syncHudScrubberNow();
+      if (video.paused) {
+        playerOverlay.classList.remove("hud-hidden");
+        clearTimeout(hudTimer);
+      } else {
+        scheduleHudHide();
+      }
     }
+    updateSubtitlePositionForVideoBox();
+  };
+  if (!playerOverlay.classList.contains("is-playing")) {
+    if (activeMkvPlayer && !video.paused && typeof video.requestVideoFrameCallback === "function") {
+      if (pendingFrameRevealId === null && !pendingFrameRevealTimer) {
+        const revealAttempt = streamAttemptId;
+        const revealSession = playbackSessionId;
+        pendingFrameRevealId = video.requestVideoFrameCallback(() => {
+          if (revealAttempt !== streamAttemptId || revealSession !== playbackSessionId) return;
+          commitReveal();
+        });
+        pendingFrameRevealTimer = setTimeout(() => {
+          if (revealAttempt !== streamAttemptId || revealSession !== playbackSessionId) return;
+          commitReveal();
+        }, 250);
+      }
+    } else {
+      commitReveal();
+    }
+  } else {
+    updateSubtitlePositionForVideoBox();
   }
-  updateSubtitlePositionForVideoBox();
   if (playContext && !playContext.isOffline) {
     if (currentPlayingStream && !playContext.isLive) {
       saveCachedStream(playContext.videoId, currentPlayingStream);
@@ -13344,6 +13514,7 @@ async function closePlayer() {
   }
   stopTelemetryLoop();
   stopSubtitleRaf();
+  stopNativeStallWatchdog();
   clearWatchdogs();
   clearTimeout(videoCheckTimer);
   clearTimeout(hudTimer);
