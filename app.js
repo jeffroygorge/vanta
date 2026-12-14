@@ -7,7 +7,7 @@ if (typeof Promise.withResolvers !== "function") {
   };
 }
 
-const APP_VERSION = "v0.4.39";
+const APP_VERSION = "v0.4.40";
 
 // --- Persistent Crash Log Ring Buffer (survives iOS Jetsam reloads) ---
 const CRASH_LOG_KEY = "vanta_crash_log";
@@ -1477,7 +1477,49 @@ function isDebridSafeMode() {
   return (localStorage.getItem("vanta_debrid_safe") || "on") === "on";
 }
 
-const safeModeCorsBlockedHosts = new Set();
+const SAFE_MODE_CORS_CACHE_KEY = "vanta_safe_mode_cors_hosts_v1";
+const SAFE_MODE_CORS_TTL_MS = 7 * 24 * 60 * 60 * 1000;
+
+function loadSafeModeCorsMap() {
+  const now = Date.now();
+  const map = new Map();
+  let dirty = false;
+  try {
+    const raw = localStorage.getItem(SAFE_MODE_CORS_CACHE_KEY);
+    if (raw) {
+      const parsed = JSON.parse(raw);
+      if (parsed && typeof parsed === "object") {
+        for (const [host, exp] of Object.entries(parsed)) {
+          const cleanHost = String(host || "").trim().toLowerCase();
+          const expMs = Number(exp || 0);
+          if (cleanHost && expMs > now) {
+            map.set(cleanHost, expMs);
+          } else if (cleanHost) {
+            dirty = true;
+          }
+        }
+      }
+    }
+  } catch (e) {}
+  if (dirty) {
+    try {
+      const obj = {};
+      for (const [k, v] of map.entries()) obj[k] = v;
+      localStorage.setItem(SAFE_MODE_CORS_CACHE_KEY, JSON.stringify(obj));
+    } catch (e) {}
+  }
+  return map;
+}
+
+function saveSafeModeCorsMap(map) {
+  try {
+    const obj = {};
+    for (const [k, v] of map.entries()) obj[k] = v;
+    localStorage.setItem(SAFE_MODE_CORS_CACHE_KEY, JSON.stringify(obj));
+  } catch (e) {}
+}
+
+const safeModeCorsBlockedHosts = loadSafeModeCorsMap();
 
 function getStreamHostname(urlOrHost) {
   const raw = String(urlOrHost || "").trim();
@@ -1490,14 +1532,65 @@ function getStreamHostname(urlOrHost) {
 
 function markSafeModeCorsBlockedHost(urlOrHost) {
   const h = getStreamHostname(urlOrHost);
-  if (h) safeModeCorsBlockedHosts.add(h);
+  if (!h) return "";
+  if (typeof navigator !== "undefined" && navigator.onLine === false) {
+    if (!safeModeCorsBlockedHosts.has(h)) safeModeCorsBlockedHosts.set(h, Date.now() + SAFE_MODE_CORS_TTL_MS);
+    return h;
+  }
+  safeModeCorsBlockedHosts.set(h, Date.now() + SAFE_MODE_CORS_TTL_MS);
+  saveSafeModeCorsMap(safeModeCorsBlockedHosts);
   return h;
 }
 
-function isSafeModeCorsBlockedHost(url) {
+function isSafeModeCorsBlockedHost(urlOrHost) {
   if (!safeModeCorsBlockedHosts.size) return false;
-  const h = getStreamHostname(url);
-  return Boolean(h && safeModeCorsBlockedHosts.has(h));
+  const h = getStreamHostname(urlOrHost);
+  if (!h) return false;
+  const exp = safeModeCorsBlockedHosts.get(h);
+  if (!exp) return false;
+  if (exp <= Date.now()) {
+    safeModeCorsBlockedHosts.delete(h);
+    saveSafeModeCorsMap(safeModeCorsBlockedHosts);
+    return false;
+  }
+  return true;
+}
+
+async function probeSafeModeCorsHostsForStreams(streams, parentSignal = null) {
+  if (!isDebridSafeMode() || !Array.isArray(streams) || !streams.length) return false;
+  if (typeof navigator !== "undefined" && navigator.onLine === false) return false;
+
+  const sampleByHost = new Map();
+  for (const s of streams) {
+    if (!s?.url || s._isUncached) continue;
+    const h = getStreamHostname(s.url);
+    if (!h || isSafeModeCorsBlockedHost(h) || sampleByHost.has(h)) continue;
+    sampleByHost.set(h, s.url);
+    if (sampleByHost.size >= 5) break;
+  }
+  if (!sampleByHost.size) return false;
+
+  let learnedAny = false;
+  await Promise.all(Array.from(sampleByHost.entries()).map(async ([h, sampleUrl]) => {
+    if (parentSignal?.aborted) return;
+    const ctrl = new AbortController();
+    const timer = setTimeout(() => ctrl.abort(), 1400);
+    const onAbort = () => ctrl.abort();
+    if (parentSignal) parentSignal.addEventListener("abort", onAbort, { once: true });
+    try {
+      const res = await fetch(sampleUrl, { method: "HEAD", cache: "no-store", signal: ctrl.signal });
+      try { res.body?.cancel?.(); } catch (e) {}
+    } catch (e) {
+      if (!parentSignal?.aborted && e?.name !== "AbortError") {
+        markSafeModeCorsBlockedHost(h);
+        learnedAny = true;
+      }
+    } finally {
+      clearTimeout(timer);
+      if (parentSignal) parentSignal.removeEventListener("abort", onAbort);
+    }
+  }));
+  return learnedAny;
 }
 
 function isAutoPlayMkvEligible(stream) {
@@ -7372,7 +7465,7 @@ function rankStreams(streams, isLive = false, preferredSig = null, mediaType = "
   const cachedRe = /(⚡|✅|(?:tb|rd|ad|pm|dl|ed|oc)\+|instant|cached)/i;
   const prefLangObj = LANGUAGE_LIST.find(l => l.code === prefLang);
   const multiLangRe = /(\bmulti\b|\bdual[\s.-]?audio\b|\bdual\b)/i;
-  const anyForeignRe = /(\bita\b|\bitalian\b|\bsubita\b|\bfrench\b|\bfre\b|\bvf\b|\bvff\b|\bvfi\b|\btruefrench\b|\bsubfrench\b|\bvostfr\b|\besp\b|\bspa\b|\bspanish\b|\blatino\b|\blatam\b|\blat\b|\bcastellano\b|\bger\b|\bgerman\b|\brus\b|\brussian\b|\bukr\b|\bukrainian\b|\bhin\b|\bhindi\b|\btam\b|\btamil\b|\btel\b|\btelugu\b|\bpor\b|\bportuguese\b|\bdublado\b|\bpol\b|\bpolish\b|\btur\b|\bturkish\b|\bjpn\b|\bjapanese\b|\bkor\b|\bkorean\b|\bchi\b|\bchinese\b|\bcze\b|\bczech\b|\bhun\b|\bhungarian\b|\bara\b|\barabic\b|\bdut\b|\bdutch\b|\bswe\b|\bswedish\b|\bnor\b|\bnorwegian\b|\bdan\b|\bdanish\b|\bfin\b|\bfinnish\b|\bgre\b|\bgreek\b|\brom\b|\bromanian\b|\bvie\b|\bvietnamese\b|\btha\b|\bthai\b|🇫🇷|🇪🇸|🇮🇹|🇩🇪|🇷🇺|🇺🇦|🇧🇷|🇵🇹|🇮🇳|🇵🇱|🇹🇷|🇲🇽|🇯🇵|🇰🇷|🇨🇳|🇳🇱|🇨🇿|🇭🇺|🇸🇪|🇳🇴|🇩🇰|🇫🇮|🇬🇷|🇷🇴)/i;
+  const anyForeignRe = /(?:^|[^a-z0-9])(?:\d+x)?(ita|italian|subita|french|fre|vf|vff|vfi|truefrench|subfrench|vostfr|esp|spa|spanish|latino|latam|lat|castellano|ger|german|rus|russian|ukr|ukrainian|hin|hindi|tam|tamil|tel|telugu|por|portuguese|dublado|pol|polish|pl|tur|turkish|jpn|japanese|kor|korean|chi|chinese|cze|czech|hun|hungarian|ara|arabic|dut|dutch|swe|swedish|nor|norwegian|dan|danish|fin|finnish|gre|greek|rom|romanian|vie|vietnamese|tha|thai)(?=[^a-z0-9]|$)|🇫🇷|🇪🇸|🇮🇹|🇩🇪|🇷🇺|🇺🇦|🇧🇷|🇵🇹|🇮🇳|🇵🇱|🇹🇷|🇲🇽|🇯🇵|🇰🇷|🇨🇳|🇳🇱|🇨🇿|🇭🇺|🇸🇪|🇳🇴|🇩🇰|🇫🇮|🇬🇷|🇷🇴/i;
 
   return streams.map(s => {
     const filename = s.behaviorHints?.filename || "";
@@ -7409,6 +7502,9 @@ function rankStreams(streams, isLive = false, preferredSig = null, mediaType = "
       } else if (prefRes === "720p") {
         if (streamRes === "1080p") score += 120;
         else if (streamRes === "2160p") score += 40;
+      }
+      if (is480 && (prefRes === "2160p" || prefRes === "1080p")) {
+        score -= 140;
       }
 
       let matchesPrefLang = false;
@@ -7460,17 +7556,18 @@ function rankStreams(streams, isLive = false, preferredSig = null, mediaType = "
       })();
       if (estSizeBytes > 0) {
         const sizeGB = estSizeBytes / 1073741824;
+        const allowSweetSpotBonus = !is480 || prefRes === "480p";
         if (prefSize === "saver") {
           if (mediaType === "series") {
-            if (sizeGB >= 0.15 && sizeGB <= 1.5) score += 95;
-            else if (sizeGB > 1.5 && sizeGB <= 3.0) score += 35;
+            if (sizeGB >= 0.15 && sizeGB <= 1.5) { if (allowSweetSpotBonus) score += 95; }
+            else if (sizeGB > 1.5 && sizeGB <= 3.0) { if (allowSweetSpotBonus) score += 35; }
             else if (sizeGB > 3.0 && sizeGB <= 6.0) score -= 60;
-            else if (sizeGB > 6.0) score -= 200;
+            else if (sizeGB > 6.0) score -= 120;
           } else {
-            if (sizeGB >= 0.5 && sizeGB <= 4.0) score += 95;
-            else if (sizeGB > 4.0 && sizeGB <= 8.0) score += 35;
+            if (sizeGB >= 0.5 && sizeGB <= 4.0) { if (allowSweetSpotBonus) score += 95; }
+            else if (sizeGB > 4.0 && sizeGB <= 8.0) { if (allowSweetSpotBonus) score += 35; }
             else if (sizeGB > 8.0 && sizeGB <= 15.0) score -= 80;
-            else if (sizeGB > 15.0) score -= 240;
+            else if (sizeGB > 15.0) score -= 120;
           }
         } else if (prefSize === "max") {
           if (mediaType === "series") {
@@ -7489,29 +7586,29 @@ function rankStreams(streams, isLive = false, preferredSig = null, mediaType = "
             if (prefRes === "2160p" && streamRes === "2160p") {
               if (sizeGB >= 1.5 && sizeGB <= 6.5) score += 75;
               else if (sizeGB > 6.5 && sizeGB <= 12.0) score += 25;
-              else if (sizeGB > 12.0 && sizeGB <= 20.0) score -= 80;
-              else if (sizeGB > 20.0) score -= 190;
+              else if (sizeGB > 12.0 && sizeGB <= 20.0) score -= 45;
+              else if (sizeGB > 20.0) score -= 95;
               else if (sizeGB < 1.0) score -= 15;
             } else {
-              if (sizeGB >= 0.18 && sizeGB <= 2.5) score += 75;
-              else if (sizeGB > 2.5 && sizeGB <= 5.5) score += 35;
+              if (sizeGB >= 0.18 && sizeGB <= 2.5) { if (allowSweetSpotBonus) score += 75; }
+              else if (sizeGB > 2.5 && sizeGB <= 5.5) { if (allowSweetSpotBonus) score += 35; }
               else if (sizeGB > 5.5 && sizeGB <= 10.0) score -= 10;
-              else if (sizeGB > 10.0 && sizeGB <= 15.0) score -= 90;
-              else if (sizeGB > 15.0) score -= 190;
+              else if (sizeGB > 10.0 && sizeGB <= 15.0) score -= 45;
+              else if (sizeGB > 15.0) score -= 95;
               else if (sizeGB < 0.18) score -= 15;
             }
           } else {
             if (prefRes === "2160p" && streamRes === "2160p") {
               if (sizeGB >= 6.0 && sizeGB <= 22.0) score += 80;
               else if ((sizeGB >= 3.0 && sizeGB < 6.0) || (sizeGB > 22.0 && sizeGB <= 32.0)) score += 30;
-              else if (sizeGB > 32.0 && sizeGB <= 45.0) score -= 110;
-              else if (sizeGB > 45.0) score -= 240;
+              else if (sizeGB > 32.0 && sizeGB <= 45.0) score -= 60;
+              else if (sizeGB > 45.0) score -= 110;
               else if (sizeGB < 2.5) score -= 20;
             } else {
-              if (sizeGB >= 0.8 && sizeGB <= 8.5) score += 75;
-              else if (sizeGB > 8.5 && sizeGB <= 15.0) score += 30;
-              else if (sizeGB > 15.0 && sizeGB <= 25.0) score -= 80;
-              else if (sizeGB > 25.0) score -= 190;
+              if (sizeGB >= 0.8 && sizeGB <= 8.5) { if (allowSweetSpotBonus) score += 75; }
+              else if (sizeGB > 8.5 && sizeGB <= 15.0) { if (allowSweetSpotBonus) score += 30; }
+              else if (sizeGB > 15.0 && sizeGB <= 25.0) score -= 45;
+              else if (sizeGB > 25.0) score -= 95;
               else if (sizeGB < 0.45) score -= 25;
             }
           }
@@ -7938,7 +8035,8 @@ async function openDownloadPicker(type, videoId, title, poster, showTitle = "", 
   let shellMounted = false;
   let allRawStreams = [];
   let userChangedCachedFilter = false;
-  const dlFilters = { cached: "cached", res: "all", size: "all", lang: "all", sort: "small" };
+  const dlFilters = { cached: "ready", res: "all", size: "all", lang: "all", sort: "small" };
+  let didInitialCorsProbe = false;
 
   // Sticky 16:9 Vanta-styled mini preview player + audio/subtitle download readout
   const previewBox = document.createElement("div");
@@ -8239,16 +8337,22 @@ async function openDownloadPicker(type, videoId, title, poster, showTitle = "", 
     }
   };
 
+  const isSafeBlockedInApp = s => Boolean(dlLoc === "vanta" && isDebridSafeMode() && isSafeModeCorsBlockedHost(s?.url));
+
   const renderStreamBtn = (s, badge = "", parentEl = body) => {
     const btn = document.createElement("div");
     btn.className = "sheet-option";
     const isMkv = s._isConfirmedMkv;
     const useVlc = dlLoc === "vlc" || (isMkv && !isMkvWasmSupported());
     const canPreview = !isMkv || isMkvWasmSupported();
+    const safeCorsTagged = isSafeBlockedInApp(s);
+    const subParts = [s._addon];
+    if (safeCorsTagged) subParts.push("Files / VLC only (Safe Mode)");
+    else if (useVlc) subParts.push("Download in VLC");
     btn.innerHTML = `
       <div style="min-width:0; flex:1;">
         <div class="sheet-option-main">${badge ? `<span class="sub-tag-badge" style="margin-left:0; margin-right:6px;">${escHtml(badge)}</span>` : ""}${escHtml(s._resText)} • ${escHtml(s._sizeText || "Size unknown")} • ${escHtml(s._container)}${s._isCached ? " ⚡" : ""}</div>
-        <div class="sheet-option-sub">${escHtml(s._addon)}${useVlc ? " • Download in VLC" : ""}</div>
+        <div class="sheet-option-sub">${escHtml(subParts.join(" • "))}</div>
       </div>
       <div class="dl-row-actions">
         ${canPreview ? `<button type="button" class="dl-preview-btn" aria-label="Preview stream" title="Preview">${INLINE_PLAY_SVG}</button>` : ""}
@@ -8286,25 +8390,27 @@ async function openDownloadPicker(type, videoId, title, poster, showTitle = "", 
   const getActivePool = () => {
     const playable = allRawStreams.filter(s => !s._isConfirmedMkv || isMkvWasmSupported());
     const basePool = playable.length ? playable : allRawStreams;
-    const cachedPool = basePool.filter(s => s._isCached && !s._isUncached);
+    const readyPool = basePool.filter(s => !s._isUncached);
     if (!userChangedCachedFilter) {
-      dlFilters.cached = cachedPool.length > 0 ? "cached" : "all";
+      dlFilters.cached = readyPool.length > 0 ? "ready" : "all";
     }
-    if (dlFilters.cached === "cached" && cachedPool.length > 0) {
-      return { basePool, cachedPool, pool: cachedPool };
+    if (dlFilters.cached === "ready" && readyPool.length > 0) {
+      return { basePool, readyPool, pool: readyPool };
     }
-    return { basePool, cachedPool, pool: basePool };
+    return { basePool, readyPool, pool: basePool };
   };
 
   const buildQuickPicksAndRest = pool => {
     const nonUncached = pool.filter(s => !s._isUncached);
     const pickSource = nonUncached.length ? nonUncached : pool;
-    const cachedPreferred = pickSource.filter(s => s._isCached);
-    const qpPool = cachedPreferred.length >= 3 ? cachedPreferred : pickSource;
+    const corsFriendly = pickSource.filter(s => !isSafeBlockedInApp(s));
+    const qpPool = corsFriendly.length >= 3 ? corsFriendly : (corsFriendly.length > 0 ? corsFriendly : pickSource);
 
-    const sortBySizeCachedFirst = arr => arr.slice().sort((a, b) => {
+    const sortBySizeReadyFirst = arr => arr.slice().sort((a, b) => {
       const uDiff = (a._isUncached ? 1 : 0) - (b._isUncached ? 1 : 0);
       if (uDiff !== 0) return uDiff;
+      const corsDiff = (isSafeBlockedInApp(a) ? 1 : 0) - (isSafeBlockedInApp(b) ? 1 : 0);
+      if (corsDiff !== 0) return corsDiff;
       const cDiff = (b._isCached ? 1 : 0) - (a._isCached ? 1 : 0);
       if (cDiff !== 0) return cDiff;
       return (a._sizeBytes || Number.MAX_SAFE_INTEGER) - (b._sizeBytes || Number.MAX_SAFE_INTEGER);
@@ -8350,7 +8456,7 @@ async function openDownloadPicker(type, videoId, title, poster, showTitle = "", 
       qpPool.slice(0, 3).forEach((s, i) => addPick(["Quick Pick 1", "Quick Pick 2", "Quick Pick 3"][i], s));
     }
 
-    const bySize = sortBySizeCachedFirst(pool);
+    const bySize = sortBySizeReadyFirst(pool);
     const rest = bySize.filter(s => !pickedUrls.has(s.url));
     return { quickPicks, rest };
   };
@@ -8372,9 +8478,9 @@ async function openDownloadPicker(type, videoId, title, poster, showTitle = "", 
       if (rest.length) {
         const lbl2 = document.createElement("div");
         lbl2.className = "pm-section-label";
-        lbl2.textContent = dlFilters.cached === "cached"
-          ? `Cached Streams — Smallest First (${rest.length})`
-          : `All Streams — Cached First (${rest.length})`;
+        lbl2.textContent = dlFilters.cached === "ready"
+          ? `Ready Streams — Smallest First (${rest.length})`
+          : `All Streams — Ready First (${rest.length})`;
         resultsContainer.appendChild(lbl2);
 
         const PAGE_SIZE = 25;
@@ -8408,13 +8514,15 @@ async function openDownloadPicker(type, videoId, title, poster, showTitle = "", 
     }
 
     const { filtered } = getIndexedFilteredStreams(pool, dlFilters);
-    const ordered = dlFilters.cached === "all"
-      ? filtered.slice().sort((a, b) => {
-          const uDiff = (a.s._isUncached ? 1 : 0) - (b.s._isUncached ? 1 : 0);
-          if (uDiff !== 0) return uDiff;
-          return 0;
-        })
-      : filtered;
+    const ordered = filtered.slice().sort((a, b) => {
+      if (dlFilters.cached === "all") {
+        const uDiff = (a.s._isUncached ? 1 : 0) - (b.s._isUncached ? 1 : 0);
+        if (uDiff !== 0) return uDiff;
+      }
+      const corsDiff = (isSafeBlockedInApp(a.s) ? 1 : 0) - (isSafeBlockedInApp(b.s) ? 1 : 0);
+      if (corsDiff !== 0) return corsDiff;
+      return 0;
+    });
     const lbl = document.createElement("div");
     lbl.className = "pm-section-label";
     lbl.textContent = `Matching Streams (${ordered.length})`;
@@ -8458,8 +8566,8 @@ async function openDownloadPicker(type, videoId, title, poster, showTitle = "", 
 
   const renderFilterBar = () => {
     filterRowHost.innerHTML = "";
-    const { basePool, cachedPool, pool } = getActivePool();
-    if (basePool.length <= 1 && !cachedPool.length) return;
+    const { basePool, readyPool, pool } = getActivePool();
+    if (basePool.length <= 1 && !readyPool.length) return;
 
     const { indexed: dlIndexed } = getIndexedFilteredStreams(pool, dlFilters);
     const filterRow = document.createElement("div");
@@ -8483,9 +8591,9 @@ async function openDownloadPicker(type, videoId, title, poster, showTitle = "", 
       return sel;
     };
 
-    if (cachedPool.length > 0 && basePool.length > cachedPool.length) {
+    if (readyPool.length > 0 && basePool.length > readyPool.length) {
       const cachedSel = makeDlSelect(
-        [["cached", `Cached Only (${cachedPool.length})`], ["all", `All Sources (${basePool.length})`]],
+        [["ready", `Ready Only (${readyPool.length})`], ["all", `All Sources (${basePool.length})`]],
         dlFilters.cached,
         v => {
           userChangedCachedFilter = true;
@@ -8495,7 +8603,7 @@ async function openDownloadPicker(type, videoId, title, poster, showTitle = "", 
         },
         true
       );
-      cachedSel.classList.toggle("is-active", dlFilters.cached === "cached");
+      cachedSel.classList.toggle("is-active", dlFilters.cached === "ready");
       filterRow.appendChild(cachedSel);
     }
 
@@ -8583,6 +8691,14 @@ async function openDownloadPicker(type, videoId, title, poster, showTitle = "", 
 
     renderFilterBar();
     renderDownloadLists();
+
+    if (!didInitialCorsProbe && dlLoc === "vanta" && isDebridSafeMode() && allRawStreams.length > 0) {
+      didInitialCorsProbe = true;
+      probeSafeModeCorsHostsForStreams(allRawStreams, pickerCtrl.signal).then(learned => {
+        if (!learned || myPickerToken !== dlPickerToken || pickerCtrl.signal.aborted) return;
+        renderDownloadLists();
+      }).catch(() => {});
+    }
   };
 
   let lateMerged = false;
@@ -9717,6 +9833,12 @@ async function startInAppDownload(url, videoId, title, poster, fallbackSizeText,
     }
 
     console.warn(`[DL] Failed ${safeName} (status=${err?.httpStatus || 0}): ${err?.message || err}`);
+    if (isDebridSafeMode() && !err?.httpStatus && err?.name !== "AbortError") {
+      markSafeModeCorsBlockedHost(downloadUrl);
+      if (originalSourceUrl && originalSourceUrl !== downloadUrl) {
+        markSafeModeCorsBlockedHost(originalSourceUrl);
+      }
+    }
     const safeBlocked = isDebridSafeMode();
     openSheet(safeBlocked ? "In-App Download Blocked" : "In-App Download Failed", "");
     const body = document.getElementById("sheetBody");
@@ -10149,7 +10271,7 @@ async function playOfflineDownload(record, opts = {}) {
   playerOverlay.classList.add("is-playing");
   syncBodyScrollLock();
   startTelemetryLoop();
-  playerOverlay.style.backgroundImage = "none";
+  playerOverlay.style.backgroundImage = record.poster ? `url('${record.poster}')` : "none";
   setPlayerLoaderBranding(null, record.title, record.videoId, false);
   document.getElementById("playerTitle").textContent = record.title;
   document.getElementById("scrubRow").classList.remove("hidden");
@@ -11177,7 +11299,8 @@ async function startPlayback(item, type, videoId, title, startAtSec, backdropUrl
   playerOverlay.classList.remove("hidden", "is-playing", "hud-hidden");
   syncBodyScrollLock();
   startTelemetryLoop();
-  playerOverlay.style.backgroundImage = backdropUrl ? `url('${backdropUrl}')` : "none";
+  const resolvedLoaderBg = backdropUrl || item?.poster || "";
+  playerOverlay.style.backgroundImage = resolvedLoaderBg ? `url('${resolvedLoaderBg}')` : "none";
   setPlayerLoaderBranding(item, title, videoId, isLive);
   document.getElementById("playerTitle").textContent = title;
   document.getElementById("scrubRow").classList.toggle("hidden", isLive);
