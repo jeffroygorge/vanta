@@ -1,4 +1,4 @@
-// mkv-engine.js (v0.4.31 — Dual-Source AirPlay Fallback + Wall-Clock Freeze Watchdog)
+// mkv-engine.js (v0.4.36 — Safe Mode CORS Fast-Fail + Oversized GOP Anti-Jump Staging)
 
 const MEDIABUNNY_URLS = [
   new URL("./mediabunny/mediabunny.min.mjs", import.meta.url).href,
@@ -23,9 +23,11 @@ const PARSE_TIMEOUT_MS = 25000;          // Give large MKVs up to 25s to parse h
 const MB_FRAGMENT_DURATION_SEC = 2.0;    // ~2s fMP4 fragments from Mediabunny
 const HEAVY_CHUNK_KB = 10000;            // >= 10 MB fragments (~40 Mbps+) use compact forward buffer + background staging
 const STAGED_APPEND_AHEAD_SEC = 4.0;     // Append staged heavy chunk once <= 4s buffered ahead
-const ULTRA_HEAVY_CHUNK_KB = 14000;      // >= 14 MB fragments (50GB+ 4K remuxes) tighten eviction to stay under Safari's ~105 MB SourceBuffer quota
-const ULTRA_HEAVY_KEEP_BEHIND_SEC = 4.5; // Stays strictly behind active 3s 4K GOPs to prevent Safari buf=empty self-eviction
-const ULTRA_HEAVY_STAGED_AHEAD_SEC = 3.0; // Append staged >= 14 MB chunk once <= 3.0s buffered ahead
+const ULTRA_HEAVY_CHUNK_KB = 14000;      // >= 14 MB fragments (heavy remuxes / long GOPs) tighten eviction to stay under Safari's SourceBuffer quota
+const GIANT_CHUNK_KB = 18000;            // >= 18 MB single-GOP fragments (e.g. 10s H.264 GOPs) defer append until near GOP end to prevent 3s Safari GC jumps
+const ULTRA_HEAVY_KEEP_BEHIND_SEC = 2.0; // Clears completed prior GOPs before appending >= 14 MB fragments
+const ULTRA_HEAVY_STAGED_AHEAD_SEC = 2.0; // Append staged >= 14 MB chunk once <= 2.0s buffered ahead
+const GIANT_STAGED_AHEAD_SEC = 0.75;     // Append staged >= 18 MB (or GC-evicted) chunk right before GOP boundary (~0.75s left)
 const SEEK_DEBOUNCE_MS = 250;            // Debounce rapid unbuffered scrubs so only the final target fetches
 
 let mediabunnyModulePromise = null;
@@ -731,6 +733,14 @@ async function createByteSource(opts, abortCtrl) {
       return probeGetViaXhr(targetUrl, range);
     };
 
+    // Fast-fail in Safe Mode if the stream's hostname is already known to block CORS
+    if (!proxyUrl && isKnownCorsBlocked(mediaUrl)) {
+      const err = new Error("SAFE_MODE_CORS_BLOCKED");
+      err.code = "SAFE_MODE_CORS_BLOCKED";
+      err.blockedHost = getHostname(mediaUrl);
+      throw err;
+    }
+
     // Step 1: Resolve cross-origin 302 redirects with a zero-body HEAD request first (unless host already known CORS-blocked).
     let headLength = 0;
     if (!useProxy) {
@@ -740,6 +750,12 @@ async function createByteSource(opts, abortCtrl) {
           mediaUrl = headProbe.url;
           console.log(`[MKV] HEAD resolved redirect to final CDN URL (status=${headProbe.status})`);
           if (proxyUrl && isKnownCorsBlocked(mediaUrl)) useProxy = true;
+          else if (!proxyUrl && isKnownCorsBlocked(mediaUrl)) {
+            const err = new Error("SAFE_MODE_CORS_BLOCKED");
+            err.code = "SAFE_MODE_CORS_BLOCKED";
+            err.blockedHost = getHostname(mediaUrl);
+            throw err;
+          }
         }
         if (headProbe.status >= 200 && headProbe.status < 300 && headProbe.contentLengthHeader > 1024) {
           headLength = headProbe.contentLengthHeader;
@@ -775,8 +791,10 @@ async function createByteSource(opts, abortCtrl) {
       } catch (directErr) {
         if (directErr?.name === "AbortError" && abortCtrl.signal.aborted) throw directErr;
         if (!proxyUrl) {
+          markCorsBlocked(mediaUrl);
           const err = new Error("SAFE_MODE_CORS_BLOCKED");
           err.code = "SAFE_MODE_CORS_BLOCKED";
+          err.blockedHost = getHostname(mediaUrl);
           throw err;
         }
         markCorsBlocked(mediaUrl);
@@ -1371,7 +1389,58 @@ async function createMediabunnyMkvPlayer(videoEl, opts, byteSource, abortCtrl) {
   let lastEvictCutoff = 0;
   let coldSeekTarget = null;
   let lastChunkKB = 0;
+  const recentChunkKBs = [];
+  let safariGcEvictedActiveGop = false;
+  let stagedWakeTimer = null;
   let quotaMaxAheadSec = MAX_BUFFERED_AHEAD_SEC;
+
+  const recordChunkKB = (kb) => {
+    lastChunkKB = kb;
+    recentChunkKBs.push(kb);
+    if (recentChunkKBs.length > 4) recentChunkKBs.shift();
+  };
+
+  const getRecentMaxChunkKB = () => {
+    let m = lastChunkKB;
+    for (let i = 0; i < recentChunkKBs.length; i++) {
+      if (recentChunkKBs[i] > m) m = recentChunkKBs[i];
+    }
+    return m;
+  };
+
+  const getStagedAppendThresholdSec = (fragBytes = 0) => {
+    const fragKB = fragBytes > 0 ? Math.round(fragBytes / 1024) : 0;
+    const peakKB = Math.max(getRecentMaxChunkKB(), fragKB);
+    if (safariGcEvictedActiveGop) return 0.55;
+    if (peakKB >= GIANT_CHUNK_KB) return GIANT_STAGED_AHEAD_SEC;
+    if (peakKB >= ULTRA_HEAVY_CHUNK_KB) return ULTRA_HEAVY_STAGED_AHEAD_SEC;
+    return STAGED_APPEND_AHEAD_SEC;
+  };
+
+  const clearStagedWakeTimer = () => {
+    if (stagedWakeTimer) {
+      clearTimeout(stagedWakeTimer);
+      stagedWakeTimer = null;
+    }
+  };
+
+  const scheduleStagedWake = (aheadSec, thresholdSec) => {
+    clearStagedWakeTimer();
+    if (stopped || seeking || !stagedFrag || videoEl.paused) return;
+    const waitSec = aheadSec - thresholdSec;
+    if (waitSec <= 0.05) {
+      stagedWakeTimer = setTimeout(() => {
+        stagedWakeTimer = null;
+        if (!stopped && !seeking && !pumping && stagedFrag && isMsOpen()) pump();
+      }, 60);
+    } else if (waitSec <= 3.0) {
+      const delayMs = Math.max(80, Math.min(400, Math.round(waitSec * 1000)));
+      stagedWakeTimer = setTimeout(() => {
+        stagedWakeTimer = null;
+        if (!stopped && !seeking && !pumping && stagedFrag && isMsOpen()) pump();
+      }, delayMs);
+    }
+  };
   let lastFrameCheckVideoT = -1;
   let lastFrameCheckTotal = -1;
   let lastFreezeRecoverAt = 0;
@@ -1437,9 +1506,11 @@ async function createMediabunnyMkvPlayer(videoEl, opts, byteSource, abortCtrl) {
   const evictBehind = async (forceEmergency = false, upcomingBytes = 0) => {
     if (!isMsOpen() || !videoEl.buffered.length) return;
     const curT = videoEl.currentTime || 0;
-    const isUltraHeavy = lastChunkKB >= ULTRA_HEAVY_CHUNK_KB || upcomingBytes >= ULTRA_HEAVY_CHUNK_KB * 1024;
-    const keepSec = forceEmergency
-      ? 1.5
+    const peakKB = Math.max(getRecentMaxChunkKB(), Math.round(upcomingBytes / 1024));
+    const isUltraHeavy = peakKB >= ULTRA_HEAVY_CHUNK_KB;
+    const isGiant = safariGcEvictedActiveGop || peakKB >= GIANT_CHUNK_KB;
+    const keepSec = (forceEmergency || isGiant)
+      ? 1.2
       : (isUltraHeavy ? ULTRA_HEAVY_KEEP_BEHIND_SEC : KEEP_BEHIND_SEC);
     const cutoff = Math.max(0, curT - keepSec);
     if (cutoff <= 2) return;
@@ -1526,7 +1597,7 @@ async function createMediabunnyMkvPlayer(videoEl, opts, byteSource, abortCtrl) {
     if (view.byteLength <= MAX_SLICE) {
       await appendSlice(view);
       totalBytesAppended += view.byteLength;
-      lastChunkKB = Math.round(view.byteLength / 1024);
+      recordChunkKB(Math.round(view.byteLength / 1024));
       return;
     }
     for (let off = 0; off < view.byteLength; off += MAX_SLICE) {
@@ -1542,7 +1613,7 @@ async function createMediabunnyMkvPlayer(videoEl, opts, byteSource, abortCtrl) {
       }
       totalBytesAppended += slice.byteLength;
     }
-    lastChunkKB = Math.round(view.byteLength / 1024);
+    recordChunkKB(Math.round(view.byteLength / 1024));
   };
 
   const shiftPacket = (pkt, deltaSec) => {
@@ -1572,6 +1643,7 @@ async function createMediabunnyMkvPlayer(videoEl, opts, byteSource, abortCtrl) {
     audioMetaSent = false;
     outputChunks = [];
     stagedFrag = null;
+    clearStagedWakeTimer();
     boxTracker = null;
     lastWrittenPos = 0;
     prevGopMaxVideoTs = -1;
@@ -1964,9 +2036,11 @@ async function createMediabunnyMkvPlayer(videoEl, opts, byteSource, abortCtrl) {
           if (stopped || seeking || !isMsOpen()) break;
           const curT = videoEl.currentTime || 0;
           const ahead = bufferedAhead();
-          const isHeavy = lastChunkKB >= HEAVY_CHUNK_KB;
-          const isUltraHeavyCur = lastChunkKB >= ULTRA_HEAVY_CHUNK_KB;
-          const baseMaxAhead = isUltraHeavyCur ? 6 : (isHeavy ? 8 : MAX_BUFFERED_AHEAD_SEC);
+          const peakKB = getRecentMaxChunkKB();
+          const isHeavy = peakKB >= HEAVY_CHUNK_KB;
+          const isUltraHeavyCur = peakKB >= ULTRA_HEAVY_CHUNK_KB;
+          const isGiantCur = safariGcEvictedActiveGop || peakKB >= GIANT_CHUNK_KB;
+          const baseMaxAhead = isGiantCur ? 2 : (isUltraHeavyCur ? 5 : (isHeavy ? 8 : MAX_BUFFERED_AHEAD_SEC));
           const maxAhead = Math.min(baseMaxAhead, quotaMaxAheadSec);
 
           // Guard against unbuffered forward gaps: if SourceBuffer already has data well past currentTime while ahead is 0,
@@ -2004,23 +2078,26 @@ async function createMediabunnyMkvPlayer(videoEl, opts, byteSource, abortCtrl) {
 
           if (mediaSource && "streaming" in mediaSource && !mediaSource.streaming && ahead > Math.min(10, maxAhead)) break;
 
-          // When a heavy 4K chunk is already staged in JS RAM, wait until buffered ahead drops below threshold before appending
-          const isUltraHeavy = lastChunkKB >= ULTRA_HEAVY_CHUNK_KB || (stagedFrag?.data?.byteLength >= ULTRA_HEAVY_CHUNK_KB * 1024);
-          const stagedAppendAhead = isUltraHeavy ? ULTRA_HEAVY_STAGED_AHEAD_SEC : STAGED_APPEND_AHEAD_SEC;
+          // When a heavy chunk is already staged in JS RAM, wait until buffered ahead drops below threshold before appending
+          const stagedAppendAhead = getStagedAppendThresholdSec(stagedFrag?.data?.byteLength || 0);
           if (stagedFrag) {
-            if (ahead > stagedAppendAhead) break;
+            if (ahead > stagedAppendAhead) {
+              scheduleStagedWake(ahead, stagedAppendAhead);
+              break;
+            }
+            clearStagedWakeTimer();
           } else if (ahead > maxAhead) {
             if (!isHeavy) break;
-            // Heavy 4K path: download + remux the next fragment in the background into stagedFrag instead of leaving the network idle
+            // Heavy remux path: download + remux the next fragment in the background into stagedFrag instead of leaving the network idle
             if (videoEl.currentTime < 0.1 && startupBytesAppended >= MAX_STARTUP_BYTES) break;
             const nextFrag = await readNextFragment(true);
             if (stopped || seeking) break;
             if (!nextFrag.data?.byteLength && !nextFrag.finished) break;
-            const nextStagedAhead = (isUltraHeavy || (nextFrag.data?.byteLength >= ULTRA_HEAVY_CHUNK_KB * 1024))
-              ? ULTRA_HEAVY_STAGED_AHEAD_SEC
-              : STAGED_APPEND_AHEAD_SEC;
-            if (bufferedAhead() > nextStagedAhead) {
+            const nextStagedAhead = getStagedAppendThresholdSec(nextFrag.data?.byteLength || 0);
+            const curAheadAfterRead = bufferedAhead();
+            if (curAheadAfterRead > nextStagedAhead) {
               stagedFrag = nextFrag;
+              scheduleStagedWake(curAheadAfterRead, nextStagedAhead);
               break;
             }
             // Buffer drained below threshold while downloading -> append immediately below
@@ -2074,6 +2151,7 @@ async function createMediabunnyMkvPlayer(videoEl, opts, byteSource, abortCtrl) {
               const firstStart = videoEl.buffered.start(0);
               if (videoEl.currentTime < firstStart - 0.5) {
                 // Safari internal SourceBuffer GC evicted the active GOP behind currentTime
+                safariGcEvictedActiveGop = true;
                 const gap = firstStart - videoEl.currentTime;
                 console.warn(`[MKV:MB] Safari GC evicted active GOP (t=${videoEl.currentTime.toFixed(2)}s < bufStart=${firstStart.toFixed(2)}s, gap=${gap.toFixed(1)}s); snapping to ${firstStart.toFixed(2)}s`);
                 coldSeekTarget = firstStart + 0.05;
@@ -2508,11 +2586,17 @@ async function createMediabunnyMkvPlayer(videoEl, opts, byteSource, abortCtrl) {
         }
       }
     }
-    const stagedUltraHeavy = lastChunkKB >= ULTRA_HEAVY_CHUNK_KB || (stagedFrag?.data?.byteLength >= ULTRA_HEAVY_CHUNK_KB * 1024);
+    const curAhead = bufferedAhead();
     const wakeAhead = stagedFrag
-      ? (stagedUltraHeavy ? ULTRA_HEAVY_STAGED_AHEAD_SEC : STAGED_APPEND_AHEAD_SEC)
-      : (lastChunkKB >= HEAVY_CHUNK_KB ? 8 : 12);
-    if (!pumping && !stopped && !seeking && !pumpNeedsRecovery && bufferedAhead() < wakeAhead) pump();
+      ? getStagedAppendThresholdSec(stagedFrag.data?.byteLength || 0)
+      : (getRecentMaxChunkKB() >= HEAVY_CHUNK_KB ? 8 : 12);
+    if (!pumping && !stopped && !seeking && !pumpNeedsRecovery) {
+      if (curAhead < wakeAhead) {
+        pump();
+      } else if (stagedFrag && curAhead <= wakeAhead + 3.0) {
+        scheduleStagedWake(curAhead, wakeAhead);
+      }
+    }
   };
 
   const onExternalAbortMb = () => {
@@ -2541,6 +2625,7 @@ async function createMediabunnyMkvPlayer(videoEl, opts, byteSource, abortCtrl) {
     document.removeEventListener("visibilitychange", onVisibilityChange);
     clearBgResumeTimer();
     clearWaitingLogTimer();
+    clearStagedWakeTimer();
     if (freezeWatchTimer) { clearInterval(freezeWatchTimer); freezeWatchTimer = null; }
     if (seekDebounceTimer) { clearTimeout(seekDebounceTimer); seekDebounceTimer = null; }
     if (postSeekWatchTimer) { clearTimeout(postSeekWatchTimer); postSeekWatchTimer = null; }
@@ -2885,6 +2970,7 @@ async function createMediabunnyMkvPlayer(videoEl, opts, byteSource, abortCtrl) {
     document.removeEventListener("visibilitychange", onVisibilityChange);
     clearBgResumeTimer();
     clearWaitingLogTimer();
+    clearStagedWakeTimer();
     if (freezeWatchTimer) { clearInterval(freezeWatchTimer); freezeWatchTimer = null; }
     await closeRemuxSession();
     try { input?.dispose?.(); } catch {}
