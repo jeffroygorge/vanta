@@ -7,7 +7,7 @@ if (typeof Promise.withResolvers !== "function") {
   };
 }
 
-const APP_VERSION = "v0.4.34";
+const APP_VERSION = "v0.4.35";
 
 // --- Persistent Crash Log Ring Buffer (survives iOS Jetsam reloads) ---
 const CRASH_LOG_KEY = "vanta_crash_log";
@@ -1676,6 +1676,7 @@ async function init() {
     if (g.id !== "secAccount") g.classList.remove("open");
   });
   initSearchOverlay();
+  initDetailPlayHoldGesture();
   initDownloadToastSwipe();
   initNativeGestures();
   applySubtitleAppearance();
@@ -6244,6 +6245,11 @@ function openEpisodeContextMenu(ep, videoId, displayTitle, seasonNum, rowEl) {
     startPlayback(currentDetailMeta, "series", videoId, displayTitle, 0, ep.thumbnail || currentDetailMeta.background, false);
   });
 
+  addAction("Choose Stream", () => {
+    closeCwPopover();
+    openPrePlayStreamPicker(currentDetailMeta, "series", videoId, displayTitle, 0, ep.thumbnail || currentDetailMeta.background);
+  });
+
   addAction(isWatched ? "Mark as Unwatched" : "Mark as Watched", () => {
     closeCwPopover();
     const localSet = getLocalWatchedEpisodes(seriesId);
@@ -6292,21 +6298,337 @@ function openEpisodeContextMenu(ep, videoId, displayTitle, seasonNum, rowEl) {
   window.addEventListener("scroll", cwScrollCloseHandler, { capture: true, passive: true });
 }
 
-function playCurrentDetailPrimary() {
-  if (!currentDetailMeta) return;
+let detailPlayHoldSuppressUntil = 0;
+
+function initDetailPlayHoldGesture() {
+  const playBtn = document.getElementById("detailPlayLabel")?.closest("button");
+  if (!playBtn || playBtn.dataset.holdBound === "1") return;
+  playBtn.dataset.holdBound = "1";
+  playBtn.style.webkitTouchCallout = "none";
+  playBtn.style.webkitUserSelect = "none";
+  playBtn.style.userSelect = "none";
+  playBtn.style.transition = "transform 0.14s ease, opacity 0.14s ease";
+
+  let holdTimer = null;
+  let startX = 0;
+  let startY = 0;
+
+  const clearHold = () => {
+    if (holdTimer) { clearTimeout(holdTimer); holdTimer = null; }
+    playBtn.style.transform = "";
+  };
+
+  const startHold = (x, y) => {
+    clearHold();
+    startX = x;
+    startY = y;
+    playBtn.style.transform = "scale(0.96)";
+    holdTimer = setTimeout(() => {
+      holdTimer = null;
+      playBtn.style.transform = "";
+      detailPlayHoldSuppressUntil = Date.now() + 750;
+      openDetailStreamPickerPrimary();
+    }, 450);
+  };
+
+  playBtn.addEventListener("touchstart", e => {
+    if (e.touches.length !== 1) { clearHold(); return; }
+    startHold(e.touches[0].clientX, e.touches[0].clientY);
+  }, { passive: true });
+  playBtn.addEventListener("touchmove", e => {
+    if (!holdTimer || e.touches.length !== 1) return;
+    if (Math.abs(e.touches[0].clientX - startX) > 10 || Math.abs(e.touches[0].clientY - startY) > 10) {
+      clearHold();
+    }
+  }, { passive: true });
+  playBtn.addEventListener("touchend", clearHold, { passive: true });
+  playBtn.addEventListener("touchcancel", clearHold, { passive: true });
+  playBtn.addEventListener("mousedown", e => {
+    if (e.button !== 0) return;
+    startHold(e.clientX, e.clientY);
+  });
+  playBtn.addEventListener("mouseup", clearHold);
+  playBtn.addEventListener("mouseleave", clearHold);
+  playBtn.addEventListener("contextmenu", e => e.preventDefault());
+  playBtn.addEventListener("click", e => {
+    if (Date.now() < detailPlayHoldSuppressUntil) {
+      e.preventDefault();
+      e.stopImmediatePropagation();
+    }
+  }, true);
+}
+
+function getDetailPrimaryTarget() {
+  if (!currentDetailMeta) return null;
   const existing = libraryMap[currentDetailMeta._id];
   if (currentDetailMeta.type === "movie") {
     const offset = existing?.state?.timeOffset ? Math.floor(existing.state.timeOffset / 1000) : 0;
-    startPlayback(currentDetailMeta, "movie", currentDetailMeta._id, currentDetailMeta.name, offset, currentDetailMeta.background || currentDetailMeta.poster, false);
-    return;
+    return {
+      item: currentDetailMeta,
+      type: "movie",
+      videoId: currentDetailMeta._id,
+      title: currentDetailMeta.name,
+      offset,
+      backdrop: currentDetailMeta.background || currentDetailMeta.poster
+    };
   }
   const target = getPrimarySeriesEpisode(currentDetailMeta);
-  if (!target?.ep) return;
+  if (!target?.ep) return null;
   const ep = target.ep;
   const videoId = ep.id || `${currentDetailMeta._id}:${ep.season}:${ep.episode}`;
   const epName = ep.name || ep.title || `Episode ${ep.episode}`;
   const offset = target.isResume && existing?.state?.timeOffset ? Math.floor(existing.state.timeOffset / 1000) : 0;
-  startPlayback(currentDetailMeta, "series", videoId, epName, offset, ep.thumbnail || currentDetailMeta.background, false);
+  return {
+    item: currentDetailMeta,
+    type: "series",
+    videoId,
+    title: epName,
+    offset,
+    backdrop: ep.thumbnail || currentDetailMeta.background
+  };
+}
+
+function playCurrentDetailPrimary() {
+  if (Date.now() < detailPlayHoldSuppressUntil) return;
+  const t = getDetailPrimaryTarget();
+  if (!t) return;
+  startPlayback(t.item, t.type, t.videoId, t.title, t.offset, t.backdrop, false);
+}
+
+function openDetailStreamPickerPrimary() {
+  const t = getDetailPrimaryTarget();
+  if (!t) return;
+  openPrePlayStreamPicker(t.item, t.type, t.videoId, t.title, t.offset, t.backdrop);
+}
+
+async function openPrePlayStreamPicker(item, type, videoId, title, startAtSec, backdropUrl) {
+  if (!navigator.onLine) {
+    showToast("Offline Mode — Connect to the internet to stream.");
+    return;
+  }
+  if (partyRoom && !partyIsHost && !partyAllowGuestControls && !partyApplyingRemote) {
+    showToast("You're in a Watch Party — leave the room to watch something else.", 3000);
+    return;
+  }
+  if (!getEffectiveStreamAddons(false).length) {
+    openSheet("Choose Stream", `<p style="color:var(--muted);">Sign in under Settings or add a custom stream add-on first.</p>`);
+    return;
+  }
+
+  if (prePlayPickerAbortCtrl) {
+    try { prePlayPickerAbortCtrl.abort(); } catch (e) {}
+  }
+  const pickerCtrl = new AbortController();
+  prePlayPickerAbortCtrl = pickerCtrl;
+  const myToken = ++prePlayPickerToken;
+
+  openSheet(`Choose Stream — ${title}`, `<p style="color:var(--muted);">Finding streams...</p>`, { tall: true });
+
+  const body = document.getElementById("sheetBody");
+  const titleEl = document.getElementById("sheetTitle");
+  const pickerFilters = { res: "all", size: "all", lang: "all", sort: "best" };
+  let allRawStreams = [];
+  let shellMounted = false;
+
+  const filterRowHost = document.createElement("div");
+  const statusBanner = document.createElement("div");
+  statusBanner.style.cssText = "font-size:0.74rem; color:var(--muted); margin:0 2px 8px;";
+  const listHost = document.createElement("div");
+
+  const renderList = () => {
+    listHost.innerHTML = "";
+    const { filtered } = getIndexedFilteredStreams(allRawStreams, pickerFilters);
+    if (titleEl) {
+      titleEl.textContent = filtered.length === allRawStreams.length
+        ? `Choose Stream (${allRawStreams.length})`
+        : `Choose Stream (${filtered.length} of ${allRawStreams.length})`;
+    }
+    if (!filtered.length) {
+      const empty = document.createElement("p");
+      empty.style.cssText = "color:var(--muted); font-size:0.84rem; margin:8px 2px;";
+      empty.textContent = "No streams match these filters.";
+      listHost.appendChild(empty);
+      return;
+    }
+
+    const PAGE_SIZE = 40;
+    let renderedCount = 0;
+    const listWrap = document.createElement("div");
+    listHost.appendChild(listWrap);
+
+    const moreBtn = document.createElement("button");
+    moreBtn.className = "btn-secondary";
+    moreBtn.style.cssText = "width:100%; margin-top:6px;";
+    listHost.appendChild(moreBtn);
+
+    const renderNextBatch = () => {
+      const nextEnd = Math.min(filtered.length, renderedCount + PAGE_SIZE);
+      for (let i = renderedCount; i < nextEnd; i++) {
+        const { s, origIdx } = filtered[i];
+        const btn = document.createElement("button");
+        btn.className = "sheet-option";
+        const shortName = (s._filename || s.title || s.name || "").split("\n")[0].slice(0, 58);
+        btn.innerHTML = `
+          <div>
+            <div class="sheet-option-main">#${origIdx + 1} · ${escHtml(s._resText)}${s._hdrTag ? " • " + escHtml(s._hdrTag) : ""} • ${escHtml(s._sizeText || "—")} • ${escHtml(s._container)}${s._isCached ? " ⚡" : ""}</div>
+            <div class="sheet-option-sub">${escHtml(s._addon)}${shortName ? " — " + escHtml(shortName) : ""}</div>
+          </div>
+          <span style="color:var(--progress); font-weight:700; display:inline-flex; align-items:center;">${INLINE_PLAY_SVG}</span>
+        `;
+        btn.onclick = () => {
+          const pickedList = allRawStreams.slice();
+          closeSheet();
+          startPlayback(item, type, videoId, title, startAtSec, backdropUrl, false, {
+            preselectedStream: s,
+            preloadedStreams: pickedList
+          });
+        };
+        listWrap.appendChild(btn);
+      }
+      renderedCount = nextEnd;
+      const remaining = filtered.length - renderedCount;
+      if (remaining > 0) {
+        moreBtn.textContent = `Show More (${remaining} remaining)`;
+        moreBtn.classList.remove("hidden");
+      } else {
+        moreBtn.classList.add("hidden");
+      }
+    };
+    moreBtn.onclick = renderNextBatch;
+    renderNextBatch();
+  };
+
+  const renderFilterBar = () => {
+    filterRowHost.innerHTML = "";
+    if (allRawStreams.length <= 1) return;
+    const { indexed } = getIndexedFilteredStreams(allRawStreams, pickerFilters);
+    const filterRow = document.createElement("div");
+    filterRow.className = "stream-filter-row";
+
+    const makeSel = (options, initialVal, onChange) => {
+      const sel = document.createElement("select");
+      sel.className = "stream-filter-select";
+      options.forEach(([val, label]) => {
+        const opt = document.createElement("option");
+        opt.value = val;
+        opt.textContent = label;
+        sel.appendChild(opt);
+      });
+      if (options.some(([val]) => val === initialVal)) sel.value = initialVal;
+      sel.classList.toggle("is-active", sel.value !== options[0][0]);
+      sel.onchange = () => {
+        sel.classList.toggle("is-active", sel.value !== options[0][0]);
+        onChange(sel.value);
+      };
+      return sel;
+    };
+
+    const resOrder = ["4K", "1080p", "720p", "480p", "Other"];
+    const presentRes = resOrder.filter(r => indexed.some(x => x.resBucket === r));
+    if (presentRes.length > 1) {
+      if (pickerFilters.res !== "all" && !presentRes.includes(pickerFilters.res)) pickerFilters.res = "all";
+      filterRow.appendChild(makeSel(
+        [["all", "Res: All"], ...presentRes.map(r => [r, r])],
+        pickerFilters.res,
+        v => { pickerFilters.res = v; renderList(); }
+      ));
+    } else {
+      pickerFilters.res = "all";
+    }
+
+    const sizeDefs = [["lt2", "< 2 GB"], ["2to6", "2–6 GB"], ["6to15", "6–15 GB"], ["15plus", "15 GB+"]];
+    const presentSizes = sizeDefs.filter(([k]) => indexed.some(x => x.sizeBucket === k));
+    if (presentSizes.length > 1) {
+      if (pickerFilters.size !== "all" && !presentSizes.some(([k]) => k === pickerFilters.size)) pickerFilters.size = "all";
+      filterRow.appendChild(makeSel(
+        [["all", "Size: Any"], ...presentSizes],
+        pickerFilters.size,
+        v => { pickerFilters.size = v; renderList(); }
+      ));
+    } else {
+      pickerFilters.size = "all";
+    }
+
+    const langOpts = [];
+    if (indexed.some(x => x.langs.has("multi"))) langOpts.push(["multi", "Multi / Dual"]);
+    for (const l of LANGUAGE_LIST) {
+      if (l.streamRe && indexed.some(x => x.langs.has(l.code))) langOpts.push([l.code, l.name]);
+    }
+    if (langOpts.length > 0) {
+      if (pickerFilters.lang !== "all" && !langOpts.some(([k]) => k === pickerFilters.lang)) pickerFilters.lang = "all";
+      filterRow.appendChild(makeSel(
+        [["all", "Lang: All"], ...langOpts],
+        pickerFilters.lang,
+        v => { pickerFilters.lang = v; renderList(); }
+      ));
+    } else {
+      pickerFilters.lang = "all";
+    }
+
+    if (indexed.some(x => (x.s._sizeBytes || 0) > 0)) {
+      filterRow.appendChild(makeSel(
+        [["best", "Sort: Best"], ["small", "Smallest"], ["large", "Largest"]],
+        pickerFilters.sort,
+        v => { pickerFilters.sort = v; renderList(); }
+      ));
+    }
+
+    if (filterRow.children.length) filterRowHost.appendChild(filterRow);
+  };
+
+  const applyUpdate = (rawList, isFinal = false) => {
+    if (myToken !== prePlayPickerToken || pickerCtrl.signal.aborted) return;
+    allRawStreams = Array.isArray(rawList) ? rawList : [];
+
+    if (!allRawStreams.length) {
+      if (isFinal) {
+        if (titleEl) titleEl.textContent = `Choose Stream — ${title}`;
+        body.innerHTML = `<p style="color:var(--muted);">No streams found.</p>`;
+      }
+      return;
+    }
+
+    if (!shellMounted) {
+      shellMounted = true;
+      body.innerHTML = "";
+      body.appendChild(filterRowHost);
+      body.appendChild(statusBanner);
+      body.appendChild(listHost);
+    }
+
+    if (isFinal) {
+      statusBanner.textContent = "";
+      statusBanner.classList.add("hidden");
+    } else {
+      statusBanner.textContent = "Checking remaining sources…";
+      statusBanner.classList.remove("hidden");
+    }
+
+    renderFilterBar();
+    renderList();
+  };
+
+  const seriesIdForSig = type === "series" ? (item?._id || item?.id || videoId.split(":")[0]) : null;
+  let preferredSig = seriesIdForSig ? getSeriesSignature(seriesIdForSig) : null;
+  if (preferredSig && isPreferMp4Enabled() && preferredSig.container === "MKV") preferredSig = null;
+  const cachedStream = getCachedStream(videoId);
+
+  let lateMerged = false;
+  const initialStreams = await fetchAndProcessStreams(
+    type,
+    videoId,
+    false,
+    preferredSig,
+    pickerCtrl.signal,
+    updatedList => {
+      lateMerged = true;
+      applyUpdate(updatedList, true);
+    },
+    null,
+    cachedStream?._addon || ""
+  );
+  if (myToken !== prePlayPickerToken || pickerCtrl.signal.aborted) return;
+  applyUpdate(initialStreams, lateMerged || getEffectiveStreamAddons(false).length <= 1);
 }
 
 function downloadCurrentDetailPrimary() {
@@ -7135,6 +7457,8 @@ let dlPreviewAbortCtrl = null;
 let dlPreviewAttemptId = 0;
 let dlPickerAbortCtrl = null;
 let dlPickerToken = 0;
+let prePlayPickerAbortCtrl = null;
+let prePlayPickerToken = 0;
 
 async function destroyDownloadPreview() {
   dlPreviewAttemptId++;
@@ -7165,6 +7489,11 @@ function closeSheet() {
   if (dlPickerAbortCtrl) {
     try { dlPickerAbortCtrl.abort(); } catch (e) {}
     dlPickerAbortCtrl = null;
+  }
+  prePlayPickerToken++;
+  if (prePlayPickerAbortCtrl) {
+    try { prePlayPickerAbortCtrl.abort(); } catch (e) {}
+    prePlayPickerAbortCtrl = null;
   }
   destroyDownloadPreview();
   const backdrop = document.getElementById("bottomSheet");
@@ -10572,7 +10901,7 @@ function updatePlayerHudMeta(isMkvOverride = null, hasAirplayFallbackOverride = 
   }
 }
 
-async function startPlayback(item, type, videoId, title, startAtSec, backdropUrl, isLive = false) {
+async function startPlayback(item, type, videoId, title, startAtSec, backdropUrl, isLive = false, opts = null) {
   if (!navigator.onLine) {
     showToast("Offline Mode — Connect to the internet to stream.");
     return;
@@ -10671,6 +11000,35 @@ async function startPlayback(item, type, videoId, title, startAtSec, backdropUrl
   // Pre-warm MKV engine module in parallel while scraping stream add-ons
   if (!isLive && isMkvWasmSupported()) {
     getMkvEngine().catch(() => {});
+  }
+
+  // Fast path: user manually chose a stream before playback via long-press Play or episode menu
+  if (opts?.preselectedStream?.url) {
+    const picked = opts.preselectedStream;
+    const preList = Array.isArray(opts.preloadedStreams) && opts.preloadedStreams.length
+      ? opts.preloadedStreams.slice()
+      : [picked];
+    if (!preList.some(s => s && s.url === picked.url)) preList.unshift(picked);
+    allFoundStreams = preList;
+    autoPlayStreams = isLive
+      ? preList.slice()
+      : preList.filter(s => !s._isUncached && (!s._isConfirmedMkv || isMkvWasmSupported()));
+    if (!autoPlayStreams.some(s => s.url === picked.url)) autoPlayStreams.unshift(picked);
+    streamIdx = Math.max(0, autoPlayStreams.findIndex(s => s.url === picked.url));
+    manualStreamMode = true;
+    updateNextStreamButtonUI();
+
+    if (!isLive) {
+      fetchIntroDbSegments(type, videoId, mySession);
+      if (type === "series") {
+        const seriesId = item._id || item.id || videoId.split(":")[0];
+        loadSeriesContextForPlayer(seriesId, videoId);
+      }
+      fetchSubtitles(type, videoId, mySession, buildStreamSubExtras(picked));
+    }
+
+    playSpecificStream(picked, "Loading...", false);
+    return;
   }
 
   const seriesIdForSig = (!isLive && type === "series") ? (item?._id || item?.id || videoId.split(":")[0]) : null;
