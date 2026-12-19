@@ -60,47 +60,127 @@ Vanta is a static web app with no build step required.
 
   ```javascript
   export default {
-    async fetch(request) {
-      const corsHeaders = {
-        "Access-Control-Allow-Origin": "*",
-        "Access-Control-Allow-Methods": "GET, HEAD, OPTIONS",
-        "Access-Control-Allow-Headers": "Range, Content-Type, Accept",
-        "Access-Control-Expose-Headers": "Content-Length, Content-Range, Accept-Ranges, Content-Type"
-      };
+  async fetch(request) {
+    const corsHeaders = {
+      "Access-Control-Allow-Origin": "*",
+      "Access-Control-Allow-Methods": "GET, HEAD, OPTIONS",
+      "Access-Control-Allow-Headers": "Range, Content-Type, Accept",
+      "Access-Control-Expose-Headers": "Content-Length, Content-Range, Accept-Ranges, Content-Type"
+    };
 
-      if (request.method === "OPTIONS") {
-        return new Response(null, { status: 204, headers: corsHeaders });
+    if (request.method === "OPTIONS") {
+      return new Response(null, { status: 204, headers: corsHeaders });
+    }
+
+    const reqUrl = new URL(request.url);
+    const target = reqUrl.searchParams.get("url");
+    if (!target || !/^https?:\/\//i.test(target)) {
+      return new Response("Missing ?url= parameter", { status: 400, headers: corsHeaders });
+    }
+
+    const hlsMode = reqUrl.searchParams.get("hls") === "1";
+    const headersParam = reqUrl.searchParams.get("headers") || "";
+
+    const fwdHeaders = new Headers();
+    for (const h of ["range", "accept", "accept-language"]) {
+      const val = request.headers.get(h);
+      if (val) fwdHeaders.set(h, val);
+    }
+    if (hlsMode) {
+      fwdHeaders.set("User-Agent", "VLC/3.0.20 LibVLC/3.0.20");
+    }
+
+    if (headersParam) {
+      try {
+        const custom = JSON.parse(headersParam);
+        const blocked = new Set(["host", "content-length", "connection", "transfer-encoding"]);
+        for (const [k, v] of Object.entries(custom || {})) {
+          if (k && v != null && !blocked.has(k.toLowerCase())) {
+            fwdHeaders.set(k, String(v));
+          }
+        }
+      } catch (e) {}
+    }
+
+    // Cloudflare Workers blocks outbound fetch() to bare IPv4 addresses;
+    // rewrite IPv4 hosts via nip.io so live IPTV streams aren't 403'd at the edge.
+    const fetchUrl = (() => {
+      try {
+        const u = new URL(target);
+        if (/^\d{1,3}(\.\d{1,3}){3}$/.test(u.hostname)) {
+          u.hostname = `${u.hostname}.nip.io`;
+          return u.href;
+        }
+      } catch (e) {}
+      return target;
+    })();
+
+    const upstream = await fetch(fetchUrl, {
+      method: request.method === "HEAD" ? "HEAD" : "GET",
+      headers: fwdHeaders,
+      redirect: "follow"
+    });
+
+    const respHeaders = new Headers(upstream.headers);
+    for (const [k, v] of Object.entries(corsHeaders)) {
+      respHeaders.set(k, v);
+    }
+
+    const ct = (upstream.headers.get("content-type") || "").toLowerCase();
+    const finalUrl = target;
+    const isPlaylist = request.method !== "HEAD" && upstream.ok && (
+      ct.includes("mpegurl") ||
+      /\.m3u8(\?|$)/i.test(finalUrl) ||
+      (hlsMode && (ct.includes("text/") || ct === ""))
+    );
+
+    if (isPlaylist) {
+      const text = await upstream.text();
+      if (text.trimStart().startsWith("#EXTM3U")) {
+        const proxyBase = `${reqUrl.origin}/?url=`;
+        const suffix = `&hls=1${headersParam ? `&headers=${encodeURIComponent(headersParam)}` : ""}`;
+        const wrap = raw => {
+          try {
+            const abs = new URL(raw.trim(), finalUrl).href;
+            return `${proxyBase}${encodeURIComponent(abs)}${suffix}`;
+          } catch (e) {
+            return raw;
+          }
+        };
+
+        const rewritten = text.split(/\r?\n/).map(line => {
+          const trimmed = line.trim();
+          if (!trimmed) return line;
+          if (trimmed.startsWith("#")) {
+            return line.replace(/URI="([^"]+)"/gi, (_, uri) => `URI="${wrap(uri)}"`);
+          }
+          return wrap(trimmed);
+        }).join("\n");
+
+        respHeaders.set("Content-Type", "application/vnd.apple.mpegurl; charset=utf-8");
+        respHeaders.delete("Content-Length");
+        respHeaders.delete("Content-Encoding");
+        return new Response(rewritten, {
+          status: upstream.status,
+          statusText: upstream.statusText,
+          headers: respHeaders
+        });
       }
 
-      const target = new URL(request.url).searchParams.get("url");
-      if (!target || !/^https?:\/\//i.test(target)) {
-        return new Response("Missing ?url= parameter", { status: 400, headers: corsHeaders });
-      }
-
-      const fwdHeaders = new Headers();
-      for (const h of ["range", "accept", "accept-language"]) {
-        const val = request.headers.get(h);
-        if (val) fwdHeaders.set(h, val);
-      }
-
-      const upstream = await fetch(target, {
-        method: request.method === "HEAD" ? "HEAD" : "GET",
-        headers: fwdHeaders,
-        redirect: "follow"
-      });
-
-      const respHeaders = new Headers(upstream.headers);
-      for (const [k, v] of Object.entries(corsHeaders)) {
-        respHeaders.set(k, v);
-      }
-
-      return new Response(request.method === "HEAD" ? null : upstream.body, {
+      return new Response(text, {
         status: upstream.status,
         statusText: upstream.statusText,
         headers: respHeaders
       });
     }
-  };
+
+    return new Response(request.method === "HEAD" ? null : upstream.body, {
+      status: upstream.status,
+      statusText: upstream.statusText,
+      headers: respHeaders
+    });
+  }
+};
   ```
 
   Copy your deployed Worker URL into Vanta's Settings and turn off **Safe Mode**.
