@@ -1,4 +1,4 @@
-// mkv-engine.js (v0.4.38 — Instant Start Rewind & Continuous Pump Wake-Up)
+// mkv-engine.js (v0.4.45 — readyState=1 Open-GOP Keyframe Nudge)
 
 const MEDIABUNNY_URLS = [
   new URL("./mediabunny/mediabunny.min.mjs", import.meta.url).href,
@@ -2477,9 +2477,11 @@ async function createMediabunnyMkvPlayer(videoEl, opts, byteSource, abortCtrl) {
 
       if (ahead >= 1.5 && (Date.now() - lastFreezeRecoverAt) > 8000) {
         if (wallStallNudgedT < 0 || Math.abs(curT - wallStallNudgedT) >= 1.5) {
-          wallStallNudgedT = curT;
-          const nudged = curT + 0.08;
-          console.warn(`[MKV:MB] Nudging stalled playhead ${curT.toFixed(2)}s -> ${nudged.toFixed(2)}s`);
+          const isOpenGopFreeze = videoEl.readyState === 1 && ahead >= 6.0;
+          const nudgeDelta = isOpenGopFreeze ? Math.min(3.0, Math.max(2.0, ahead - 2.0)) : 0.08;
+          const nudged = curT + nudgeDelta;
+          wallStallNudgedT = nudged;
+          console.warn(`[MKV:MB] Nudging stalled playhead ${curT.toFixed(2)}s -> ${nudged.toFixed(2)}s${isOpenGopFreeze ? " (rs=1 keyframe jump)" : ""}`);
           coldSeekTarget = nudged;
           try { videoEl.currentTime = nudged; } catch {}
           videoEl.play().catch(() => {});

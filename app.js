@@ -7,7 +7,7 @@ if (typeof Promise.withResolvers !== "function") {
   };
 }
 
-const APP_VERSION = "v0.4.44";
+const APP_VERSION = "v0.4.45";
 
 // --- Persistent Crash Log Ring Buffer (survives iOS Jetsam reloads) ---
 const CRASH_LOG_KEY = "vanta_crash_log";
@@ -708,6 +708,8 @@ const MAX_LANG_MISMATCH_ATTEMPTS = 5;
 let langMismatchCandidate = null;
 let langMismatchAttempts = 0;
 let langMismatchRejectedSizes = new Set();
+let decoderRejectedSizes = new Set();
+let allLiveStreamsFailed = false;
 let currentSubFetchKey = "";
 let currentSubHasHashMatch = false;
 let currentSubFetchToken = 0;
@@ -11448,6 +11450,8 @@ async function startPlayback(item, type, videoId, title, startAtSec, backdropUrl
   langMismatchCandidate = null;
   langMismatchAttempts = 0;
   langMismatchRejectedSizes = new Set();
+  decoderRejectedSizes = new Set();
+  allLiveStreamsFailed = false;
   currentSubFetchKey = "";
   currentSubHasHashMatch = false;
   currentSubFetchToken++;
@@ -11660,19 +11664,73 @@ async function startPlayback(item, type, videoId, title, startAtSec, backdropUrl
   loadStreamFromQueue(0);
 }
 
+function markDecoderRejectedStream(stream, extraBytes = 0) {
+  if (!stream || playContext?.isLive) return;
+  const s1 = Number(stream?._sizeBytes || stream?.behaviorHints?.videoSize || 0);
+  const s2 = Number(extraBytes || activeMkvPlayer?.info?.contentLength || 0);
+  if (s1 > 0) decoderRejectedSizes.add(s1);
+  if (s2 > 0) decoderRejectedSizes.add(s2);
+}
+
+function openLiveExternalFallbackSheet() {
+  if (!playContext?.isLive) return;
+  const extName = { outplayer: "Outplayer", vlc: "VLC", infuse: "Infuse", vidhub: "VidHub" }[localStorage.getItem("alder_extPlayer") || "vlc"] || "External Player";
+  const count = allFoundStreams.length;
+  const primaryStream = currentPlayingStream || allFoundStreams[0] || null;
+
+  openSheet("Live Stream Unavailable in Safari", "");
+  const body = document.getElementById("sheetBody");
+  body.innerHTML = `<p style="color:var(--muted); font-size:0.86rem; line-height:1.45; margin:0 0 14px;">All ${count} live feed${count === 1 ? "" : "s"} for this channel couldn't decode in Safari. Many IPTV channels still play cleanly in ${escHtml(extName)}.</p>`;
+
+  if (primaryStream?.url) {
+    const extBtn = document.createElement("button");
+    extBtn.className = "btn-primary";
+    extBtn.style.cssText = "width:100%; margin-bottom:10px;";
+    extBtn.textContent = `Open in ${extName}`;
+    extBtn.onclick = () => {
+      closeSheet();
+      openInExternalPlayer(primaryStream.url);
+    };
+    body.appendChild(extBtn);
+  }
+
+  if (count > 0) {
+    const listBtn = document.createElement("button");
+    listBtn.className = "btn-secondary";
+    listBtn.style.cssText = "width:100%; margin-bottom:10px;";
+    listBtn.textContent = `Show All Feeds (${count})`;
+    listBtn.onclick = () => openShowStreamsSheet({ fromPlayerMenu: false });
+    body.appendChild(listBtn);
+  }
+
+  const closeBtn = document.createElement("button");
+  closeBtn.className = "btn-secondary";
+  closeBtn.style.width = "100%";
+  closeBtn.textContent = "Close Player";
+  closeBtn.onclick = () => {
+    closeSheet();
+    closePlayer();
+  };
+  body.appendChild(closeBtn);
+}
+
 function loadStreamFromQueue(idx) {
   clearWatchdogs();
   clearTimeout(videoCheckTimer);
   playerOverlay.classList.remove("is-playing", "hud-hidden");
 
-  // Skip duplicate files that failed LANGUAGE_MISMATCH and MKVs on hosts already flagged CORS-blocked in Safe Mode
+  // Skip duplicate files that failed LANGUAGE_MISMATCH or decoder/file errors, and MKVs on CORS-blocked hosts in Safe Mode
   while (idx < autoPlayStreams.length) {
     const cand = autoPlayStreams[idx];
     const candSize = Number(cand?._sizeBytes || cand?.behaviorHints?.videoSize || 0);
     const skipLangDup = !sessionIgnoreLangPref && langMismatchRejectedSizes.size > 0 && candSize > 0 && langMismatchRejectedSizes.has(candSize);
+    const skipDecoderDup = !playContext?.isLive && decoderRejectedSizes.size > 0 && candSize > 0 && decoderRejectedSizes.has(candSize);
     const skipSafeCors = !playContext?.isLive && isDebridSafeMode() && cand?._isConfirmedMkv && isSafeModeCorsBlockedHost(cand.url);
     if (skipSafeCors) sessionPrunedSafeModeMkvs = true;
-    if (skipLangDup || skipSafeCors) {
+    if (skipDecoderDup) {
+      console.log(`[Vanta] Skipping duplicate byte-size stream (${formatBytes(candSize)}) after decoder failure:`, cand._addon || "");
+    }
+    if (skipLangDup || skipDecoderDup || skipSafeCors) {
       idx++;
       streamIdx = idx;
     } else {
@@ -11694,6 +11752,12 @@ function loadStreamFromQueue(idx) {
       return;
     }
     currentPlayingStream = allFoundStreams[0] || null;
+    if (playContext?.isLive) {
+      allLiveStreamsFailed = true;
+      setLoaderStatus(`All ${allFoundStreams.length} live feed${allFoundStreams.length === 1 ? "" : "s"} failed in Safari. Tap Open in External Player.`);
+      openLiveExternalFallbackSheet();
+      return;
+    }
     setLoaderStatus(streamQueueHadTimeout
       ? "Stream timed out on a slow connection. Try again or tap Menu → Show Streams."
       : sessionHadPlayableStream
@@ -11875,6 +11939,9 @@ async function playSpecificStream(stream, statusMsg, allowAutoFailover, streamOp
           clearWatchdogs();
           streamQueueHadTimeout = true;
           if (allowAutoFailover) {
+            if (video.readyState === 1) {
+              markDecoderRejectedStream(stream, activeMkvPlayer?.info?.contentLength || 0);
+            }
             console.warn("[Vanta] MKV stalled at readyState=" + video.readyState + " — trying next stream");
             setLoaderStatus("Loading...");
             tryNextStream();
@@ -11951,6 +12018,9 @@ async function playSpecificStream(stream, statusMsg, allowAutoFailover, streamOp
         }
       }
       if (allowAutoFailover) {
+        if (err?.code === "UNSUPPORTED_CODEC") {
+          markDecoderRejectedStream(stream, err?.contentLength || 0);
+        }
         if (err?.code === "LANGUAGE_MISMATCH") {
           const rejLen = Number(err?.contentLength || 0);
           const rejHint = Number(stream?._sizeBytes || stream?.behaviorHints?.videoSize || 0);
@@ -12183,6 +12253,10 @@ function getIndexedFilteredStreams(sourceList = allFoundStreams, filters = activ
 function skipToNextStream() {
   if (!playContext || playContext.isOffline) return;
   const usingFilters = hasActiveStreamFilters();
+  if (playContext.isLive && allLiveStreamsFailed && !usingFilters) {
+    openLiveExternalFallbackSheet();
+    return;
+  }
   let pool = [];
   if (usingFilters) {
     const matched = getIndexedFilteredStreams(allFoundStreams).filtered.map(x => x.s);
@@ -12547,21 +12621,36 @@ function openShowStreamsSheet(opts = null) {
 
   const renderNextBatch = () => {
     const nextEnd = Math.min(activeList.length, renderedCount + PAGE_SIZE);
+    const extNameShort = { outplayer: "Outplayer", vlc: "VLC", infuse: "Infuse", vidhub: "VidHub" }[localStorage.getItem("alder_extPlayer") || "vlc"] || "External";
     for (let i = renderedCount; i < nextEnd; i++) {
       const { s, origIdx } = activeList[i];
-      const btn = document.createElement("button");
+      const isLiveRow = Boolean(playContext?.isLive);
+      const btn = document.createElement(isLiveRow ? "div" : "button");
+      if (isLiveRow) { btn.setAttribute("role", "button"); btn.tabIndex = 0; }
       const isCurrent = currentPlayingStream && currentPlayingStream.url === s.url;
       btn.className = isCurrent ? "sheet-option active-stream" : "sheet-option";
       const shortName = (s._filename || s.title || s.name || "").split("\n")[0].slice(0, 58);
+      const rightPlayHtml = isCurrent
+        ? `<span class="stream-playing-pill">● Playing</span>`
+        : `<span style="color:var(--progress); font-weight:700; display:inline-flex; align-items:center;">${INLINE_PLAY_SVG}</span>`;
       btn.innerHTML = `
-        <div>
+        <div style="min-width:0; flex:1;">
           <div class="sheet-option-main">#${origIdx + 1} · ${escHtml(s._resText)}${s._hdrTag ? " • " + escHtml(s._hdrTag) : ""} • ${escHtml(s._sizeText || "—")} • ${escHtml(s._container)}${s._isCached ? " ⚡" : ""}</div>
           <div class="sheet-option-sub">${escHtml(s._addon)}${shortName ? " — " + escHtml(shortName) : ""}</div>
         </div>
-        ${isCurrent
-          ? `<span class="stream-playing-pill">● Playing</span>`
-          : `<span style="color:var(--progress); font-weight:700; display:inline-flex; align-items:center;">${INLINE_PLAY_SVG}</span>`}
+        <div style="display:flex; align-items:center; gap:8px; flex-shrink:0;">
+          ${isLiveRow && s.url ? `<button type="button" class="stream-ext-btn" style="padding:5px 9px; border-radius:8px; border:1px solid var(--border); background:rgba(255,255,255,0.08); color:#e2e8f0; font-size:0.74rem; font-weight:600; cursor:pointer;">${escHtml(extNameShort)}</button>` : ""}
+          ${rightPlayHtml}
+        </div>
       `;
+      const extRowBtn = btn.querySelector(".stream-ext-btn");
+      if (extRowBtn) {
+        extRowBtn.onclick = e => {
+          e.stopPropagation();
+          closeSheet();
+          openInExternalPlayer(s.url);
+        };
+      }
       btn.onclick = () => {
         closeSheet();
         const shouldKeepPaused = Boolean(
@@ -13695,11 +13784,42 @@ video.addEventListener("canplay", () => {
 
 video.addEventListener("playing", () => {
   playbackStarted = true;
+  if (playContext?.isLive) allLiveStreamsFailed = false;
   revealPlayingVideo();
   updateFloatingCTAs();
-  // Auto-skip audio-only black-screen streams (unsupported video codec like hev1/AV1/DV)
-  if (playContext?.isOffline || playContext?.isLive) return;
+  if (playContext?.isOffline) return;
   clearTimeout(videoCheckTimer);
+
+  // Live TV: auto-skip feeds where Safari plays audio at readyState=4 but drops 95%+ of video frames
+  if (playContext?.isLive) {
+    const startAttempt = streamAttemptId;
+    const startSession = playbackSessionId;
+    const q0 = typeof video.getVideoPlaybackQuality === "function" ? video.getVideoPlaybackQuality() : null;
+    const baseDropped = q0 ? q0.droppedVideoFrames : 0;
+    const baseTotal = q0 ? q0.totalVideoFrames : 0;
+    videoCheckTimer = setTimeout(() => {
+      if (startAttempt !== streamAttemptId || startSession !== playbackSessionId) return;
+      if (!playContext?.isLive || video.paused || video.readyState < 2) return;
+      const q1 = typeof video.getVideoPlaybackQuality === "function" ? video.getVideoPlaybackQuality() : null;
+      const dDropped = q1 ? Math.max(0, q1.droppedVideoFrames - baseDropped) : 0;
+      const dTotal = q1 ? Math.max(0, q1.totalVideoFrames - baseTotal) : 0;
+      const mostlyDropped = dTotal >= 20 && (dDropped / dTotal) >= 0.95;
+      const blackVideo = video.videoWidth === 0 && dTotal === 0;
+      if (mostlyDropped || blackVideo) {
+        console.warn(`[Vanta] Live stream video broken (drop=${dDropped}/${dTotal}, w=${video.videoWidth}) — ${manualStreamMode ? "manual mode" : "skipping"}`);
+        if (manualStreamMode) {
+          showToast("Live video isn't decoding in Safari — try Next Stream or External Player.", 3800);
+          return;
+        }
+        video.pause();
+        setLoaderStatus("Loading...");
+        tryNextStream();
+      }
+    }, 4500);
+    return;
+  }
+
+  // VOD: auto-skip audio-only black-screen streams (unsupported video codec like hev1/AV1/DV)
   videoCheckTimer = setTimeout(() => {
     if (video.paused || video.readyState < 2) return;
     // Note: iOS Safari ManagedMediaSource reports totalVideoFrames === 0 even while rendering normally,
@@ -13710,6 +13830,7 @@ video.addEventListener("playing", () => {
         showToast("Video format isn't supported (audio only) — try another stream or External Player.", 3800);
         return;
       }
+      markDecoderRejectedStream(currentPlayingStream);
       video.pause();
       setLoaderStatus("Loading...");
       tryNextStream();
@@ -13853,6 +13974,9 @@ video.addEventListener("error", () => {
     playerOverlay.classList.remove("is-playing");
     setLoaderStatus("This stream couldn't play here. Try another stream or Open in External Player.");
     return;
+  }
+  if (!playContext?.isLive && errCode === 3 && currentPlayingStream) {
+    markDecoderRejectedStream(currentPlayingStream);
   }
   setLoaderStatus("Loading...");
   tryNextStream();
