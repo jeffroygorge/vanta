@@ -7,7 +7,7 @@ if (typeof Promise.withResolvers !== "function") {
   };
 }
 
-const APP_VERSION = "v0.4.41";
+const APP_VERSION = "v0.4.43";
 
 // --- Persistent Crash Log Ring Buffer (survives iOS Jetsam reloads) ---
 const CRASH_LOG_KEY = "vanta_crash_log";
@@ -7590,7 +7590,8 @@ function rankStreams(streams, isLive = false, preferredSig = null, mediaType = "
       const mkvOk = isMkvWasmSupported();
       const isSafeModeCorsBlockedMkv = Boolean(isConfirmedMkv && isDebridSafeMode() && isSafeModeCorsBlockedHost(s.url));
       const hasDvForMp4Check = /\bdv\b|\bdovi\b|dolby[\s.-]?vision/i.test(text);
-      const isSafariSafeMp4 = isMp4 && !isConfirmedMkv && !hasDvForMp4Check && !/\bhev1\b/i.test(text);
+      const hasUnsafeHevcMp4 = /\bhev1\b/i.test(text) || (/\b(x265|h\.?265|hevc)\b/i.test(text) && !/\bhvc1\b/i.test(text));
+      const isSafariSafeMp4 = isMp4 && !isConfirmedMkv && !hasDvForMp4Check && !hasUnsafeHevcMp4;
       const nonEngInspectMkv = prefLang !== "any" && prefLang !== "eng" && !matchesPrefLang && mkvOk && !isSafeModeCorsBlockedMkv;
       if (preferMp4) {
         if (isSafariSafeMp4 && !isWrongForeignLang) score += 280;
@@ -7681,6 +7682,7 @@ function rankStreams(streams, isLive = false, preferredSig = null, mediaType = "
       if (isMp4 && !isConfirmedMkv && hasDv) score -= 220;
       else if (hasDv && !hasHdr) score -= 180;
       if (isMp4 && !isConfirmedMkv && /\bhev1\b/i.test(text)) score -= 180;
+      else if (isMp4 && !isConfirmedMkv && /\b(x265|h\.?265|hevc)\b/i.test(text) && !/\bhvc1\b/i.test(text)) score -= 140;
       if (/\b(x264|h\.?264|avc)\b/i.test(text) && prefRes !== "2160p") score += 20;
       if (/\bav1\b/i.test(text)) score -= 220;
 
@@ -10850,9 +10852,85 @@ function togglePlayPause() {
   scheduleHudHide();
 }
 
+function getLiveSeekableRange() {
+  const sk = video.seekable;
+  if (!sk || !sk.length) return null;
+  const start = sk.start(0);
+  const end = sk.end(sk.length - 1);
+  if (!Number.isFinite(start) || !Number.isFinite(end) || end <= start) return null;
+  return { start, end };
+}
+
+function jumpToLiveEdge() {
+  if (!playContext?.isLive) return;
+  const range = getLiveSeekableRange();
+  const cur = video.currentTime || 0;
+  if (range && range.end > range.start + 1) {
+    const target = Math.max(range.start, range.end - 1);
+    if (Math.abs(target - cur) > 1.2 || video.paused) {
+      rapidSeekTarget = null;
+      seekGuardUntil = Date.now() + 1800;
+      try { video.currentTime = target; } catch (e) {}
+      if (video.paused) video.play().catch(() => {});
+      updateLiveBadgeState();
+      scheduleHudHide();
+      showToast("Jumped to Live", 1800);
+      return;
+    }
+  }
+  if (currentPlayingStream?.url) {
+    const liveUrl = currentPlayingStream.url;
+    video.pause();
+    clearVideoSourcesOnly(video);
+    video.src = liveUrl;
+    video.load();
+    video.play().catch(() => {});
+    updateLiveBadgeState();
+    scheduleHudHide();
+    showToast("Reconnecting to Live...", 2000);
+  }
+}
+
+function updateLiveBadgeState() {
+  const badge = document.getElementById("playerQualityBadge");
+  if (!badge || !playContext?.isLive) return;
+  const range = getLiveSeekableRange();
+  const behindSec = range ? Math.max(0, range.end - (video.currentTime || 0)) : 0;
+  const isBehind = video.paused || behindSec > 12;
+  badge.textContent = isBehind ? "Go Live" : "LIVE";
+  badge.style.cursor = "pointer";
+  badge.style.pointerEvents = "auto";
+  badge.title = "Jump to live edge";
+  badge.onclick = e => {
+    e.stopPropagation();
+    jumpToLiveEdge();
+  };
+}
+
 function seekRelative(delta) {
   if (isPartyGuestLocked()) return;
-  if (!Number.isFinite(video.duration) || video.duration <= 0) return;
+  if (playContext?.isLive || !Number.isFinite(video.duration) || video.duration <= 0) {
+    if (!playContext?.isLive) return;
+    const range = getLiveSeekableRange();
+    if (!range) {
+      if (delta > 0) showToast("Tap Go Live to catch up", 2000);
+      scheduleHudHide();
+      return;
+    }
+    const now = Date.now();
+    const base = (rapidSeekTarget !== null && (now - rapidSeekTs) < 1600)
+      ? rapidSeekTarget
+      : (video.currentTime || range.end);
+    const liveEdge = Math.max(range.start, range.end - 0.5);
+    const nextT = Math.max(range.start, Math.min(liveEdge, base + delta));
+    rapidSeekTarget = nextT;
+    rapidSeekTs = now;
+    seekGuardUntil = now + 1800;
+    try { video.currentTime = nextT; } catch (e) {}
+    updateLiveBadgeState();
+    scheduleHudHide();
+    return;
+  }
   const now = Date.now();
   const base = (rapidSeekTarget !== null && (now - rapidSeekTs) < 1600)
     ? rapidSeekTarget
@@ -11251,10 +11329,21 @@ function updatePlayerHudMeta(isMkvOverride = null, hasAirplayFallbackOverride = 
       parts.push(currentPlayingStream._container);
     }
   }
-  if (parts.length) {
+  if (playContext?.isLive) {
+    badge.classList.remove("hidden");
+    updateLiveBadgeState();
+  } else if (parts.length) {
+    badge.onclick = null;
+    badge.style.cursor = "";
+    badge.style.pointerEvents = "";
+    badge.title = "";
     badge.textContent = parts.join(" · ");
     badge.classList.remove("hidden");
   } else {
+    badge.onclick = null;
+    badge.style.cursor = "";
+    badge.style.pointerEvents = "";
+    badge.title = "";
     badge.textContent = "";
     badge.classList.add("hidden");
   }
@@ -11896,13 +11985,22 @@ async function playSpecificStream(stream, statusMsg, allowAutoFailover, streamOp
 
   if (allowAutoFailover) {
     const timeoutMs = playContext?.isLive ? LIVE_FAILOVER_MS : FAILOVER_MS;
-    watchdog = setTimeout(() => {
+    let nativeGraceUsed = false;
+    const onNativeAutoTimeout = () => {
+      if (myAttempt !== streamAttemptId || mySession !== playbackSessionId) return;
+      if (!nativeGraceUsed && !playContext?.isLive && video.readyState >= 1 && !playerOverlay.classList.contains("is-playing")) {
+        nativeGraceUsed = true;
+        console.log(`[Vanta] Native stream metadata loaded (rs=${video.readyState}, t=${Math.round(video.currentTime || 0)}s) — granting +8s grace`);
+        watchdog = setTimeout(onNativeAutoTimeout, 8000);
+        return;
+      }
       clearWatchdogs();
       streamQueueHadTimeout = true;
-      console.warn("[Vanta] Stream timed out after", timeoutMs, "ms:", stream._container, stream._resText, stream._addon);
+      console.warn("[Vanta] Stream timed out after", nativeGraceUsed ? (timeoutMs + 8000) : timeoutMs, "ms:", stream._container, stream._resText, stream._addon);
       setLoaderStatus("Loading...");
       tryNextStream();
-    }, timeoutMs);
+    };
+    watchdog = setTimeout(onNativeAutoTimeout, timeoutMs);
   } else {
     watchdogNoticeTimer = setTimeout(() => {
       if (myAttempt !== streamAttemptId || mySession !== playbackSessionId) return;
@@ -12600,12 +12698,37 @@ function notifyLanguageFallbackIfNeeded(force = false) {
   }
 }
 
+function enforceSingleNativeAudioTrack(preferredIdx = -1) {
+  if (activeMkvPlayer) return;
+  const tracks = video.audioTracks;
+  if (!tracks || tracks.length <= 1) return;
+  let targetIdx = (preferredIdx >= 0 && preferredIdx < tracks.length) ? preferredIdx : -1;
+  if (targetIdx === -1) {
+    let enabledCount = 0;
+    let firstEnabledIdx = -1;
+    for (let i = 0; i < tracks.length; i++) {
+      if (tracks[i].enabled) {
+        enabledCount++;
+        if (firstEnabledIdx === -1) firstEnabledIdx = i;
+      }
+    }
+    if (enabledCount <= 1) return;
+    targetIdx = firstEnabledIdx >= 0 ? firstEnabledIdx : 0;
+  }
+  for (let j = 0; j < tracks.length; j++) {
+    try { tracks[j].enabled = (j === targetIdx); } catch (e) {}
+  }
+}
+
 function autoSelectNativeAudioTrack() {
   if (activeMkvPlayer) return { matched: false, mismatch: false };
-  const prefAudio = getPreferredAudioLang();
-  if (prefAudio === "any") return { matched: true, mismatch: false };
   const tracks = video.audioTracks;
   if (!tracks || !tracks.length) return { matched: false, mismatch: false };
+  const prefAudio = getPreferredAudioLang();
+  if (prefAudio === "any") {
+    enforceSingleNativeAudioTrack();
+    return { matched: true, mismatch: false };
+  }
 
   const prefRe = getLangRegex(prefAudio);
   const prefObj = LANGUAGE_LIST.find(l => l.code === prefAudio);
@@ -12627,15 +12750,12 @@ function autoSelectNativeAudioTrack() {
   }
 
   if (matchIdx !== -1) {
-    if (tracks.length > 1) {
-      for (let j = 0; j < tracks.length; j++) {
-        try { tracks[j].enabled = (j === matchIdx); } catch (e) {}
-      }
-    }
+    enforceSingleNativeAudioTrack(matchIdx);
     currentStreamAudioIsForeign = false;
     return { matched: true, mismatch: false };
   }
 
+  enforceSingleNativeAudioTrack();
   return { matched: false, mismatch: !hasUntagged };
 }
 
@@ -13398,6 +13518,9 @@ video.addEventListener("loadedmetadata", () => {
       if (video.textTracks[i] !== activeEmbeddedTrack) video.textTracks[i].mode = "disabled";
     }
   }
+  if (!activeMkvPlayer && (playContext?.isLive || playContext?.isOffline)) {
+    enforceSingleNativeAudioTrack();
+  }
   if (!activeMkvPlayer && !playContext?.isLive && !playContext?.isOffline) {
     const nativeAudioRes = autoSelectNativeAudioTrack();
     if (nativeAudioRes.mismatch && !manualStreamMode && !currentStreamIgnoreLang && getPreferredAudioLang() !== "any") {
@@ -13529,6 +13652,7 @@ function revealPlayingVideo() {
 
 video.addEventListener("canplay", () => {
   if (playContext?.sessionId && playContext.sessionId !== playbackSessionId) return;
+  if (!activeMkvPlayer) enforceSingleNativeAudioTrack();
   if (!activeMkvPlayer && !manualStreamMode && !playContext?.isOffline && !playContext?.isLive && Number.isFinite(video.duration) && video.duration > 0 && video.duration < MIN_VALID_DURATION_SEC) return;
   revealPlayingVideo();
 });
@@ -13558,10 +13682,11 @@ video.addEventListener("playing", () => {
 });
 
 video.addEventListener("play", () => { keepPausedOnSwitch = false; cancelAutoNext(); updatePlayPauseIcon(); updateMediaSessionPosition(); scheduleHudHide(); startSubtitleRaf(); });
-video.addEventListener("seeked", () => { seekGuardUntil = 0; syncHudScrubberNow(); updateSubtitleOverlay(); if (!playerOverlay.classList.contains("is-playing") && video.readyState >= 2) revealPlayingVideo(); });
+video.addEventListener("seeked", () => { seekGuardUntil = 0; syncHudScrubberNow(); updateSubtitleOverlay(); if (playContext?.isLive) updateLiveBadgeState(); if (!playerOverlay.classList.contains("is-playing") && video.readyState >= 2) revealPlayingVideo(); });
 video.addEventListener("pause", () => {
   stopSubtitleRaf();
   updatePlayPauseIcon();
+  if (playContext?.isLive) updateLiveBadgeState();
   playerOverlay.classList.remove("hud-hidden");
   syncHudScrubberNow();
   clearTimeout(hudTimer);
@@ -13598,6 +13723,7 @@ video.addEventListener("timeupdate", () => {
   updateFloatingCTAs();
   if (!playerOverlay.classList.contains("hud-hidden")) {
     syncHudScrubberNow();
+    if (playContext?.isLive) updateLiveBadgeState();
   }
   const now = Date.now();
   if (playContext?.isOffline) {
