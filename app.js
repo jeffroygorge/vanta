@@ -7,7 +7,7 @@ if (typeof Promise.withResolvers !== "function") {
   };
 }
 
-const APP_VERSION = "v0.4.43";
+const APP_VERSION = "v0.4.44";
 
 // --- Persistent Crash Log Ring Buffer (survives iOS Jetsam reloads) ---
 const CRASH_LOG_KEY = "vanta_crash_log";
@@ -594,7 +594,7 @@ function startNativeStallWatchdog() {
         resumeSeconds = Number(curT.toFixed(2));
         pendingResumeSeconds = resumeSeconds;
       }
-      const reconUrl = currentPlayingStream.url;
+      const reconUrl = getEffectiveNativeStreamUrl(currentPlayingStream);
       video.pause();
       clearVideoSourcesOnly(video);
       video.src = reconUrl;
@@ -1464,6 +1464,37 @@ async function mediaFetch(url, opts = {}) {
     return fetch(url, opts);
   }
   return proxiedFetch(url, opts);
+}
+
+function getLiveStreamProxyUrl(stream) {
+  const proxy = (localStorage.getItem("alder_proxy") || DEFAULT_PROXY || "").trim();
+  if (!proxy || !stream?.url) return "";
+  let out = `${proxy}${encodeURIComponent(stream.url)}&hls=1`;
+  const reqHeaders = stream.behaviorHints?.proxyHeaders?.request;
+  if (reqHeaders && typeof reqHeaders === "object" && Object.keys(reqHeaders).length) {
+    try {
+      out += `&headers=${encodeURIComponent(JSON.stringify(reqHeaders))}`;
+    } catch (e) {}
+  }
+  return out;
+}
+
+function shouldPreProxyLiveStream(stream) {
+  if (!playContext?.isLive || !stream?.url) return false;
+  const proxy = (localStorage.getItem("alder_proxy") || DEFAULT_PROXY || "").trim();
+  if (!proxy) return false;
+  if (/^http:\/\//i.test(stream.url)) return true;
+  const reqHeaders = stream.behaviorHints?.proxyHeaders?.request;
+  if (reqHeaders && typeof reqHeaders === "object" && Object.keys(reqHeaders).length) return true;
+  return false;
+}
+
+function getEffectiveNativeStreamUrl(stream) {
+  if (!stream?.url) return "";
+  if (playContext?.isLive && stream._useLiveProxy) {
+    return getLiveStreamProxyUrl(stream) || stream.url;
+  }
+  return stream.url;
 }
 
 function formatBytes(bytes) {
@@ -10879,7 +10910,7 @@ function jumpToLiveEdge() {
     }
   }
   if (currentPlayingStream?.url) {
-    const liveUrl = currentPlayingStream.url;
+    const liveUrl = getEffectiveNativeStreamUrl(currentPlayingStream);
     video.pause();
     clearVideoSourcesOnly(video);
     video.src = liveUrl;
@@ -11960,7 +11991,12 @@ async function playSpecificStream(stream, statusMsg, allowAutoFailover, streamOp
   clearVideoSourcesOnly(video);
   video.disableRemotePlayback = false;
   if (holdPausedNative) video.preload = "auto";
-  video.src = stream.url;
+  if (playContext?.isLive && !stream._useLiveProxy && shouldPreProxyLiveStream(stream)) {
+    stream._useLiveProxy = true;
+    stream._retriedViaLiveProxy = true;
+    console.log("[Vanta] Live stream using HLS proxy upfront:", stream._addon || "");
+  }
+  video.src = getEffectiveNativeStreamUrl(stream);
   video.load();
   if (!playContext?.isOffline) startNativeStallWatchdog();
 
@@ -13783,6 +13819,16 @@ video.addEventListener("error", () => {
       ? "This offline video couldn't be played here (unsupported video format)."
       : `Could not play this offline file (code ${errCode || "?"}).`);
     return;
+  }
+  if (playContext?.isLive && !wasMkv && errCode === 4 && currentPlayingStream && !currentPlayingStream._retriedViaLiveProxy) {
+    const proxiedLiveUrl = getLiveStreamProxyUrl(currentPlayingStream);
+    if (proxiedLiveUrl) {
+      currentPlayingStream._retriedViaLiveProxy = true;
+      currentPlayingStream._useLiveProxy = true;
+      console.warn("[Vanta] Live stream failed natively (code 4) — retrying via HLS proxy:", currentPlayingStream._addon || "");
+      playSpecificStream(currentPlayingStream, "Loading...", !manualStreamMode);
+      return;
+    }
   }
   if (!playContext?.isLive && !wasMkv && errCode === 4 && errSec === 0 && currentPlayingStream && currentPlayingStream._container === "STREAM" && !currentPlayingStream._retriedAsMkv && isMkvWasmSupported()) {
     currentPlayingStream._retriedAsMkv = true;
