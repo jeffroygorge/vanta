@@ -7,7 +7,7 @@ if (typeof Promise.withResolvers !== "function") {
   };
 }
 
-const APP_VERSION = "v0.4.45";
+const APP_VERSION = "v0.4.46";
 
 // --- Persistent Crash Log Ring Buffer (survives iOS Jetsam reloads) ---
 const CRASH_LOG_KEY = "vanta_crash_log";
@@ -710,6 +710,8 @@ let langMismatchAttempts = 0;
 let langMismatchRejectedSizes = new Set();
 let decoderRejectedSizes = new Set();
 let allLiveStreamsFailed = false;
+let liveQualityCheckedAttempt = 0;
+let liveDecoderRescuedAttempt = 0;
 let currentSubFetchKey = "";
 let currentSubHasHashMatch = false;
 let currentSubFetchToken = 0;
@@ -10945,17 +10947,23 @@ function seekRelative(delta) {
   if (playContext?.isLive || !Number.isFinite(video.duration) || video.duration <= 0) {
     if (!playContext?.isLive) return;
     const range = getLiveSeekableRange();
-    if (!range) {
-      if (delta > 0) showToast("Tap Go Live to catch up", 2000);
-      scheduleHudHide();
+    const windowSec = range ? (range.end - range.start) : 0;
+    if (!range || windowSec < 15) {
+      if (delta > 0) {
+        jumpToLiveEdge();
+      } else {
+        showToast("Live buffer too short to rewind", 1800);
+        scheduleHudHide();
+      }
       return;
     }
     const now = Date.now();
     const base = (rapidSeekTarget !== null && (now - rapidSeekTs) < 1600)
       ? rapidSeekTarget
       : (video.currentTime || range.end);
-    const liveEdge = Math.max(range.start, range.end - 0.5);
-    const nextT = Math.max(range.start, Math.min(liveEdge, base + delta));
+    const safeStart = Math.min(range.end - 1, range.start + 3);
+    const liveEdge = Math.max(safeStart, range.end - 0.5);
+    const nextT = Math.max(safeStart, Math.min(liveEdge, base + delta));
     rapidSeekTarget = nextT;
     rapidSeekTs = now;
     seekGuardUntil = now + 1800;
@@ -13790,23 +13798,30 @@ video.addEventListener("playing", () => {
   if (playContext?.isOffline) return;
   clearTimeout(videoCheckTimer);
 
-  // Live TV: auto-skip feeds where Safari plays audio at readyState=4 but drops 95%+ of video frames
+  // Live TV: startup-only dropped/frozen frame check with one silent pause/play decoder rescue
   if (playContext?.isLive) {
+    if (liveQualityCheckedAttempt === streamAttemptId) return;
+    liveQualityCheckedAttempt = streamAttemptId;
     const startAttempt = streamAttemptId;
     const startSession = playbackSessionId;
     const q0 = typeof video.getVideoPlaybackQuality === "function" ? video.getVideoPlaybackQuality() : null;
     const baseDropped = q0 ? q0.droppedVideoFrames : 0;
     const baseTotal = q0 ? q0.totalVideoFrames : 0;
+    const baseTime = video.currentTime || 0;
     videoCheckTimer = setTimeout(() => {
       if (startAttempt !== streamAttemptId || startSession !== playbackSessionId) return;
       if (!playContext?.isLive || video.paused || video.readyState < 2) return;
       const q1 = typeof video.getVideoPlaybackQuality === "function" ? video.getVideoPlaybackQuality() : null;
       const dDropped = q1 ? Math.max(0, q1.droppedVideoFrames - baseDropped) : 0;
       const dTotal = q1 ? Math.max(0, q1.totalVideoFrames - baseTotal) : 0;
+      const dt = (video.currentTime || 0) - baseTime;
       const mostlyDropped = dTotal >= 20 && (dDropped / dTotal) >= 0.95;
+      const framesFrozen = dt >= 2.5 && dTotal === 0 && video.videoWidth > 0;
       const blackVideo = video.videoWidth === 0 && dTotal === 0;
-      if (mostlyDropped || blackVideo) {
-        console.warn(`[Vanta] Live stream video broken (drop=${dDropped}/${dTotal}, w=${video.videoWidth}) — ${manualStreamMode ? "manual mode" : "skipping"}`);
+      if (!mostlyDropped && !framesFrozen && !blackVideo) return;
+
+      const failOrSkip = (dropN, totalN) => {
+        console.warn(`[Vanta] Live stream video broken (drop=${dropN}/${totalN}, w=${video.videoWidth}) — ${manualStreamMode ? "manual mode" : "skipping"}`);
         if (manualStreamMode) {
           showToast("Live video isn't decoding in Safari — try Next Stream or External Player.", 3800);
           return;
@@ -13814,7 +13829,37 @@ video.addEventListener("playing", () => {
         video.pause();
         setLoaderStatus("Loading...");
         tryNextStream();
+      };
+
+      if (liveDecoderRescuedAttempt !== startAttempt) {
+        liveDecoderRescuedAttempt = startAttempt;
+        console.warn(`[Vanta] Live decoder stalled/dropped (drop=${dDropped}/${dTotal}, w=${video.videoWidth}) — trying silent pause/play rescue`);
+        const rBaseDropped = q1 ? q1.droppedVideoFrames : 0;
+        const rBaseTotal = q1 ? q1.totalVideoFrames : 0;
+        const rBaseTime = video.currentTime || 0;
+        video.pause();
+        setTimeout(() => {
+          if (startAttempt !== streamAttemptId || startSession !== playbackSessionId || !playContext?.isLive) return;
+          video.play().catch(() => {});
+          videoCheckTimer = setTimeout(() => {
+            if (startAttempt !== streamAttemptId || startSession !== playbackSessionId) return;
+            if (!playContext?.isLive || video.paused || video.readyState < 2) return;
+            const q2 = typeof video.getVideoPlaybackQuality === "function" ? video.getVideoPlaybackQuality() : null;
+            const dDrop2 = q2 ? Math.max(0, q2.droppedVideoFrames - rBaseDropped) : 0;
+            const dTot2 = q2 ? Math.max(0, q2.totalVideoFrames - rBaseTotal) : 0;
+            const dt2 = (video.currentTime || 0) - rBaseTime;
+            const stillDropped = dTot2 >= 15 && (dDrop2 / dTot2) >= 0.95;
+            const stillFrozen = dt2 >= 2.0 && dTot2 === 0;
+            const stillBlack = video.videoWidth === 0 && dTot2 === 0;
+            if (stillDropped || stillFrozen || stillBlack) {
+              failOrSkip(dDrop2, dTot2);
+            }
+          }, 3500);
+        }, 120);
+        return;
       }
+
+      failOrSkip(dDropped, dTotal);
     }, 4500);
     return;
   }
